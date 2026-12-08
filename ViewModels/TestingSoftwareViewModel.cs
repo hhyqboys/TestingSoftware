@@ -1521,6 +1521,8 @@ namespace TestingSoftware.ViewModels
                 values[i] = (ushort)((service.Values[i * 2] << 8) | service.Values[i * 2 + 1]);
             }
             _modBusService.WriteAoMultiRegisters(service.StartAddress, values, service.SlaveId);
+            // 打出实际下发的寄存器值，便于核对"第一帧到底写的是起始值还是目标值"
+            Log.Information($"AO写入:从机0x{service.SlaveId:X2} 起始寄存器0x{service.StartAddress:X2} 值={string.Join(" ", values.Select(v => $"0x{v:X4}"))}");
         }
 
         /// <summary>
@@ -2150,9 +2152,40 @@ namespace TestingSoftware.ViewModels
                             }
 
                             // 先输出起始值，等一级稳定时间后再开始判定（首级同样不能小于最小间隔）
+                            ushort stepRegCount = (ushort)(stepService.Values.Length / 2);
+                            // 写之前回读一次：模块在软件第一次写之前，输出的是它保持的旧值（上一轮最后一级/掉电保持）。
+                            // 这一步能直接看出"最开始那一下目标电压"是不是上一轮残留的保持值。
+                            try
+                            {
+                                ushort[] oldAo = _modBusService.ReadAoRegisters(stepService.StartAddress, stepRegCount, stepService.SlaveId);
+                                Log.Information($"阶梯启动前AO保持寄存器旧值:从机0x{stepService.SlaveId:X2} 值={string.Join(" ", oldAo.Select(v => $"0x{v:X4}"))}");
+                            }
+                            catch (Exception ex)
+                            {
+                                Log.Warning($"阶梯启动前回读AO寄存器失败(不影响启动):{ex.Message}");
+                            }
+
                             stepService.ApplyStepValue(stepValue);
                             WriteAoValues(stepService);
                             Log.Information($"阶梯输出启用:{job.JobName},起始=0x{stepValue:X4},步进=0x{stepDelta:X4},上限=0x{stepMax:X4},每级等待{stepDelayMs}ms");
+
+                            await Task.Delay(100, ct);
+                            // 写之后回读：确认起始值真的落到模块，而不是被模块忽略/改写
+                            try
+                            {
+                                ushort[] nowAo = _modBusService.ReadAoRegisters(stepService.StartAddress, stepRegCount, stepService.SlaveId);
+                                Log.Information($"阶梯起始值回读:从机0x{stepService.SlaveId:X2} 值={string.Join(" ", nowAo.Select(v => $"0x{v:X4}"))}");
+                                bool lastMatch = nowAo.Length == 0 || nowAo[nowAo.Length - 1] == stepValue;
+                                if (!lastMatch)
+                                {
+                                    Log.Warning($"阶梯起始值回读不一致:期望最后一个寄存器=0x{stepValue:X4},实际=0x{nowAo[nowAo.Length - 1]:X4}");
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                Log.Warning($"阶梯起始值回读失败(不影响启动):{ex.Message}");
+                            }
+
                             await Task.Delay(stepDelayMs, ct);
                         }
 
@@ -2779,9 +2812,11 @@ namespace TestingSoftware.ViewModels
                             _modBusService.WriteOutputCoils(0x00, [false, false, false, false], 0x31);
                             _modBusService.WriteAoMultiRegisters(0x00, [0x00,0x00,0x00,0x00], 0x30);
                             }
-                            catch
+                            catch (Exception ex)
                             {
-                                //防止未接入设备报错
+                                //防止未接入设备报错；但归零失败意味着模块可能停在最后一级电压，
+                                //下一轮测试"最开始"就会看到这个残留电压，必须留痕。
+                                Log.Warning($"任务结束后IO复位失败(模块可能保持上一级输出):{ex.Message}");
                             }
                         }
                     }
