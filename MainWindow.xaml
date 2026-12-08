@@ -424,6 +424,69 @@
                                 Foreground="#2FA84F"
                                 Text="● 无故障，运行正常"
                                 Visibility="{Binding Monitor.HasFault, Converter={StaticResource BoolFalseToVisibilityConverter}}" />
+
+                            <!--  历史故障（0x0703）：与实时故障并列显示，读的是同一组故障位定义  -->
+                            <Border
+                                Height="1"
+                                Margin="0,8,0,0"
+                                Background="#E3E8EF" />
+
+                            <Grid Margin="0,8,0,0">
+                                <TextBlock FontSize="14" FontWeight="Bold" Foreground="#1B2533" Text="历史故障" />
+                                <TextBlock HorizontalAlignment="Right" FontSize="16" FontWeight="Bold" Text="{Binding Monitor.HistoricalFaultCodeText}">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Foreground" Value="#7A8797" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Monitor.HasHistoricalFault}" Value="True">
+                                                    <Setter Property="Foreground" Value="#e53935" />
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </Grid>
+                            <TextBlock
+                                Margin="0,2,0,4"
+                                FontSize="12"
+                                FontWeight="Bold"
+                                Text="{Binding Monitor.HistoricalFaultText}">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground" Value="#7A8797" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding Monitor.HasHistoricalFault}" Value="True">
+                                                <Setter Property="Foreground" Value="#e53935" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                            <ScrollViewer
+                                MaxHeight="72"
+                                VerticalScrollBarVisibility="Auto"
+                                Visibility="{Binding Monitor.HasHistoricalFault, Converter={StaticResource BoolToVisibilityConverter}}">
+                                <ItemsControl ItemsSource="{Binding Monitor.HistoricalFaultItems}">
+                                    <ItemsControl.ItemsPanel>
+                                        <ItemsPanelTemplate>
+                                            <WrapPanel />
+                                        </ItemsPanelTemplate>
+                                    </ItemsControl.ItemsPanel>
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border
+                                                Margin="0,0,5,5"
+                                                Padding="7,3"
+                                                Background="#FFF4E5"
+                                                BorderBrush="#F5D3A1"
+                                                BorderThickness="1"
+                                                CornerRadius="4">
+                                                <TextBlock FontSize="12" FontWeight="Bold" Foreground="#B26A00" Text="{Binding}" />
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </ScrollViewer>
                         </StackPanel>
                     </Border>
 

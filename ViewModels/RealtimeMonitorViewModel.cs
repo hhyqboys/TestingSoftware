@@ -38,12 +38,14 @@ namespace TestingSoftware.ViewModels
 
         /// <summary>
         /// 监控通道使用的源 DID 及其数据类型。
-        /// 母线电流 0x909(S16/A)、转速 0x903(S16/RPM)、电机温度 0x901(S16/Celsius)、故障码 0x722(U16 位掩码)。
+        /// 母线电流 0x909(S16/A)、转速 0x903(S16/RPM)、电机温度 0x901(S16/Celsius)、
+        /// 当前故障码 0x722(U16 位掩码)、历史故障码 0x703(U16 位掩码)。
         /// </summary>
         public const UInt16 DID_BUS_CURRENT = 0x909;
         public const UInt16 DID_MOTOR_SPEED = 0x903;
         public const UInt16 DID_MOTOR_TEMPERATURE = 0x901;
         public const UInt16 DID_FAULT_CODE = 0x722;
+        public const UInt16 DID_HISTORICAL_FAULT_CODE = 0x703;
 
         /// <summary>
         /// UI 刷新最小间隔（下位机上报速率远高于屏幕刷新，必须限频，否则会压垮 UI 线程）。
@@ -89,6 +91,10 @@ namespace TestingSoftware.ViewModels
         private double _motorSpeed;
         private double _motorTemperature;
         private uint _faultCode;
+        private uint _historicalFaultCode;
+
+        /// <summary>历史故障通道是否参与 2C 定义；固件不认 0x0703 时置 false，下次连接重试。</summary>
+        private bool _historicalFaultChannelEnabled = true;
 
         /// <summary>母线电流历史峰值（只增不减，用于锁定仪表量程）。</summary>
         private double _busCurrentPeak;
@@ -147,6 +153,11 @@ namespace TestingSoftware.ViewModels
         public SignalViewModel FaultCodeSignal { get; }
 
         /// <summary>
+        /// 历史故障码监控通道（0x0703）。
+        /// </summary>
+        public SignalViewModel HistoricalFaultCodeSignal { get; }
+
+        /// <summary>
         /// 参与动态 DID 定义的全部通道，顺序即上报解析顺序。
         /// </summary>
         public List<SignalViewModel> Signals { get; } = new List<SignalViewModel>();
@@ -161,6 +172,11 @@ namespace TestingSoftware.ViewModels
         /// </summary>
         public ObservableCollection<string> FaultItems { get; } = new ObservableCollection<string>();
 
+        /// <summary>
+        /// 历史故障明细（来自 0x0703 位掩码，每项一条）。
+        /// </summary>
+        public ObservableCollection<string> HistoricalFaultItems { get; } = new ObservableCollection<string>();
+
         public RealtimeMonitorViewModel(UdsService uds, McuSecurityService securityService)
         {
             _uds = uds;
@@ -170,11 +186,14 @@ namespace TestingSoftware.ViewModels
             MotorSpeedSignal = CreateSignal(DID_MOTOR_SPEED, "转速", "RPM", SignalModel.S16);
             MotorTemperatureSignal = CreateSignal(DID_MOTOR_TEMPERATURE, "电机温度", "Celsius", SignalModel.S16);
             FaultCodeSignal = CreateSignal(DID_FAULT_CODE, "故障码", "N/A", SignalModel.U16);
+            HistoricalFaultCodeSignal = CreateSignal(DID_HISTORICAL_FAULT_CODE, "历史故障码", "N/A", SignalModel.U16);
 
             Signals.Add(BusCurrentSignal);
             Signals.Add(MotorSpeedSignal);
             Signals.Add(MotorTemperatureSignal);
             Signals.Add(FaultCodeSignal);
+            // 新通道追加在末尾：2C 动态 DID 每次开启监控都会按当前列表重建，顺序变化不影响旧帧解析
+            Signals.Add(HistoricalFaultCodeSignal);
 
             // 使用出厂默认标定参数（工程加载后会用工程里的 RShunt/Aop 覆盖）。
             Configure(null);
@@ -255,6 +274,27 @@ namespace TestingSoftware.ViewModels
         /// 是否存在故障（用于界面告警着色）；数据无效时不报警。
         /// </summary>
         public bool HasFault => _dataValid && _faultCode != 0;
+
+        /// <summary>
+        /// 历史故障码原始位掩码（十六进制显示）；数据无效（断连 / 超时）显示 FF。
+        /// </summary>
+        public string HistoricalFaultCodeText => !_historicalFaultChannelEnabled
+            ? "N/A"
+            : (_dataValid ? $"0x{_historicalFaultCode:X4}" : StaleText);
+
+        /// <summary>
+        /// 历史故障码翻译结果。
+        /// </summary>
+        public string HistoricalFaultText => !_historicalFaultChannelEnabled
+            ? "未启用（固件不支持动态 DID 0x0703）"
+            : (!_dataValid
+                ? "数据无效"
+                : (_historicalFaultCode == 0 ? "无历史故障" : TestingSoftwareViewModel.GetFaultText(_historicalFaultCode)));
+
+        /// <summary>
+        /// 是否存在历史故障（用于界面告警着色）；数据无效时不报警。
+        /// </summary>
+        public bool HasHistoricalFault => _historicalFaultChannelEnabled && _dataValid && _historicalFaultCode != 0;
 
         /// <summary>
         /// 上报速率显示；数据无效时显示 FF。
@@ -415,26 +455,54 @@ namespace TestingSoftware.ViewModels
                 }
 
                 // 1) 由监控通道重新构建动态 DID，并下发 2C（defineDataByDataIdentifier）。
-                _dynamicDid.Clear();
-                foreach (var signal in Signals)
+                //    历史故障（0x0703）属于后加通道：固件若不认这个源 DID 会把整条 2C 定义打回，
+                //    所以失败时先摘掉它重下一次，保证电流/转速/温度/实时故障不被一起拖死。
+                int result;
+                while (true)
                 {
-                    _dynamicDid.AddSignal(signal);
-                }
+                    _dynamicDid.Clear();
+                    foreach (var signal in Signals)
+                    {
+                        if (signal == HistoricalFaultCodeSignal && !_historicalFaultChannelEnabled)
+                        {
+                            continue;
+                        }
 
-                Service2c service2c = new Service2c
-                {
-                    Id = DYNAMIC_DID,
-                    Subfunc = Service2c.DEFINE_BY_IDENTIFIER,
-                    BuildPayload = writer => _dynamicDid.BuildRequest(writer)
-                };
+                        _dynamicDid.AddSignal(signal);
+                    }
 
-                Pdu? response = await _uds.Request(service2c.BuildRequest());
-                int result = response == null ? -1 : service2c.ParseResponse(response);
-                if (result != 0)
-                {
+                    Service2c service2c = new Service2c
+                    {
+                        Id = DYNAMIC_DID,
+                        Subfunc = Service2c.DEFINE_BY_IDENTIFIER,
+                        BuildPayload = writer => _dynamicDid.BuildRequest(writer)
+                    };
+
+                    Pdu? response = await _uds.Request(service2c.BuildRequest());
+                    result = response == null ? -1 : service2c.ParseResponse(response);
+                    if (result == 0)
+                    {
+                        break;
+                    }
+
+                    if (_historicalFaultChannelEnabled)
+                    {
+                        _historicalFaultChannelEnabled = false;
+                        Log.Warning("实时监控：2C 带上历史故障(0x0703)定义失败(返回 {Result})，摘掉该通道后重试", result);
+                        OnPropertyChanged(nameof(HistoricalFaultCodeText));
+                        OnPropertyChanged(nameof(HistoricalFaultText));
+                        OnPropertyChanged(nameof(HasHistoricalFault));
+                        continue;
+                    }
+
                     MonitorStatus = $"定义动态 DID 0x{DYNAMIC_DID:X4} 失败";
                     Log.Warning("实时监控：2C 定义动态 DID 失败，返回 {Result}", result);
                     return -3;
+                }
+
+                if (!_historicalFaultChannelEnabled)
+                {
+                    Log.Warning("实时监控：历史故障(0x0703)通道未启用，界面显示 N/A");
                 }
 
                 // 2) 先把 Uds 的周期帧过滤标识设为动态 DID 低字节，
@@ -728,6 +796,10 @@ namespace TestingSoftware.ViewModels
             _frameRate = 0;
             _lastRateMs = HighResolutionTimer.Milliseconds;
             _lastFrameMs = 0;
+            _faultCode = 0;
+            _historicalFaultCode = 0;
+            // 每次连接都重新尝试带上历史故障通道，避免一次失败后永久降级
+            _historicalFaultChannelEnabled = true;
 
             InvalidateData("连接重置");
 
@@ -780,6 +852,11 @@ namespace TestingSoftware.ViewModels
                     FaultItems.Clear();
                     OnPropertyChanged(nameof(FaultSummaryText));
                 }
+
+                if (HistoricalFaultItems.Count > 0)
+                {
+                    HistoricalFaultItems.Clear();
+                }
             }
 
             Dispatcher? dispatcher = Application.Current?.Dispatcher;
@@ -804,6 +881,9 @@ namespace TestingSoftware.ViewModels
             OnPropertyChanged(nameof(FaultCodeText));
             OnPropertyChanged(nameof(FaultText));
             OnPropertyChanged(nameof(HasFault));
+            OnPropertyChanged(nameof(HistoricalFaultCodeText));
+            OnPropertyChanged(nameof(HistoricalFaultText));
+            OnPropertyChanged(nameof(HasHistoricalFault));
             OnPropertyChanged(nameof(BusCurrentValue));
             OnPropertyChanged(nameof(MotorSpeedValue));
             OnPropertyChanged(nameof(MotorTemperatureValue));
@@ -873,6 +953,10 @@ namespace TestingSoftware.ViewModels
             bool faultChanged = fault != _faultCode;
             _faultCode = fault;
 
+            uint historicalFault = (uint)Math.Max(0, (long)ToDouble(HistoricalFaultCodeSignal));
+            bool historicalFaultChanged = historicalFault != _historicalFaultCode;
+            _historicalFaultCode = historicalFault;
+
             OnPropertyChanged(nameof(BusCurrentText));
             OnPropertyChanged(nameof(MotorSpeedText));
             OnPropertyChanged(nameof(MotorTemperatureText));
@@ -882,12 +966,16 @@ namespace TestingSoftware.ViewModels
             OnPropertyChanged(nameof(FaultCodeText));
             OnPropertyChanged(nameof(FaultText));
             OnPropertyChanged(nameof(HasFault));
+            OnPropertyChanged(nameof(HistoricalFaultCodeText));
+            OnPropertyChanged(nameof(HistoricalFaultText));
+            OnPropertyChanged(nameof(HasHistoricalFault));
             OnPropertyChanged(nameof(FrameRateText));
             OnPropertyChanged(nameof(FrameCountText));
 
             if (busRangeChanged) OnPropertyChanged(nameof(BusCurrentMaximum));
             if (speedRangeChanged) OnPropertyChanged(nameof(MotorSpeedMaximum));
             if (faultChanged) RefreshFaultItems();
+            if (historicalFaultChanged) RefreshHistoricalFaultItems();
         }
 
         /// <summary>
@@ -902,6 +990,18 @@ namespace TestingSoftware.ViewModels
             }
 
             OnPropertyChanged(nameof(FaultSummaryText));
+        }
+
+        /// <summary>
+        /// 按历史故障位掩码刷新历史故障明细列表。
+        /// </summary>
+        private void RefreshHistoricalFaultItems()
+        {
+            HistoricalFaultItems.Clear();
+            foreach (string name in TestingSoftwareViewModel.GetFaultNames(_historicalFaultCode))
+            {
+                HistoricalFaultItems.Add(name);
+            }
         }
 
         /// <summary>
