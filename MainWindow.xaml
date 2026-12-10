@@ -358,6 +358,31 @@
                         </StackPanel>
                     </Grid>
 
+                    <!--  调试入口：连按 5 次 Ctrl 显示 / 隐藏手动开启主动上报  -->
+                    <Border
+                        x:Name="ManualUploadBar"
+                        DockPanel.Dock="Top"
+                        Margin="0,0,0,6"
+                        Padding="8"
+                        Background="#FFF8E1"
+                        BorderBrush="#F0D9A8"
+                        BorderThickness="1"
+                        CornerRadius="6"
+                        Visibility="Collapsed">
+                        <StackPanel>
+                            <Button
+                                HorizontalAlignment="Left"
+                                Padding="12,4"
+                                Command="{Binding Monitor.ManualUploadCommand}"
+                                Content="{Binding Monitor.ManualUploadText}" />
+                            <TextBlock
+                                Margin="0,4,0,0"
+                                FontSize="11"
+                                Foreground="#8A6D3B"
+                                Text="{Binding Monitor.ManualUploadCaption}" />
+                        </StackPanel>
+                    </Border>
+
                     <!--  故障码（可能同时多项，逐条列出）  -->
                     <Border
                         DockPanel.Dock="Bottom"

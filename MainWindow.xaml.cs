@@ -16,9 +16,44 @@ namespace TestingSoftware
     /// </summary>
     public partial class MainWindow : Window
     {
+        /// <summary>连按 Ctrl 计数（每累计 5 次切换一次手动上报按钮的显示状态）。</summary>
+        private int _ctrlPressCount;
+
+        /// <summary>上一次按下 Ctrl 的时刻（TickCount64），超过间隔就重新计数。</summary>
+        private long _lastCtrlPressMs;
+
+        /// <summary>判定“连按”的最大间隔（毫秒）：超过就认为不是连续按键。</summary>
+        private const long CtrlPressIntervalMs = 1500;
+
         public MainWindow()
         {
             InitializeComponent();
+            PreviewKeyDown += MainWindow_PreviewKeyDown;
+        }
+
+        /// <summary>
+        /// 连按 5 次 Ctrl（左/右均可）显示或隐藏调试用的“手动开启主动上报”按钮。
+        /// </summary>
+        private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key != Key.LeftCtrl && e.Key != Key.RightCtrl) return;
+            if (e.IsRepeat) return;
+
+            long now = Environment.TickCount64;
+            if (now - _lastCtrlPressMs > CtrlPressIntervalMs)
+            {
+                _ctrlPressCount = 0;
+            }
+
+            _lastCtrlPressMs = now;
+            _ctrlPressCount++;
+
+            if (_ctrlPressCount < 5) return;
+
+            _ctrlPressCount = 0;
+            ManualUploadBar.Visibility = ManualUploadBar.Visibility == Visibility.Visible
+                ? Visibility.Collapsed
+                : Visibility.Visible;
         }
         private void ScanSnTextBox_KeyDown(object sender, KeyEventArgs e)
         {

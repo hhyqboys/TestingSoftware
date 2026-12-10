@@ -195,6 +195,11 @@ namespace TestingSoftware.ViewModels
         public ICommand ToggleMonitorCommand { get; }
 
         /// <summary>
+        /// 隐藏的手动开启/停止主动上报命令（连按 5 次 Ctrl 唤出按钮后使用，调试专用）。
+        /// </summary>
+        public ICommand ManualUploadCommand { get; }
+
+        /// <summary>
         /// 当前检出的故障明细（每项一条，故障可能同时存在多个）。
         /// </summary>
         public ObservableCollection<string> FaultItems { get; } = new ObservableCollection<string>();
@@ -236,6 +241,7 @@ namespace TestingSoftware.ViewModels
             Configure(null);
 
             ToggleMonitorCommand = new AsyncCommand(async _ => await ToggleAsync());
+            ManualUploadCommand = new AsyncCommand(async _ => await ToggleManualUploadAsync());
 
             // 数据新鲜度看门狗：断链后 Windows 事件可能晚到一两分钟，界面不能一直挂着旧值
             _staleTimer = new DispatcherTimer(DispatcherPriority.Background)
@@ -260,6 +266,8 @@ namespace TestingSoftware.ViewModels
                 _isMonitoring = value;
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(ToggleButtonText));
+                OnPropertyChanged(nameof(ManualUploadText));
+                OnPropertyChanged(nameof(ManualUploadCaption));
             }
         }
 
@@ -272,6 +280,18 @@ namespace TestingSoftware.ViewModels
         /// 监控按钮文字。
         /// </summary>
         public string ToggleButtonText => IsMonitoring ? "停止监控" : "开始监控";
+
+        /// <summary>
+        /// 手动上报按钮文字（调试入口：连按 5 次 Ctrl 显示）。
+        /// </summary>
+        public string ManualUploadText => IsMonitoring ? "停止主动上报" : "手动开启主动上报";
+
+        /// <summary>
+        /// 手动上报按钮下方的状态说明。
+        /// </summary>
+        public string ManualUploadCaption => IsMonitoring
+            ? "调试入口：手动停止后测试流程仍会自动开启上报"
+            : "调试入口：不经过测试流程，直接下发 2C 定义 + 2A 开启";
 
         /// <summary>
         /// 监控状态说明（下发结果、错误原因等）。
@@ -471,6 +491,45 @@ namespace TestingSoftware.ViewModels
                 await StartAsync();
             }
         }
+
+        /// <summary>
+        /// 手动开启 / 停止主动上报（调试入口，不依赖测试流程）：
+        /// 开启时按 15s 总时限重试，停止时走标准停止流程。
+        /// </summary>
+        public async Task ToggleManualUploadAsync()
+        {
+            if (IsMonitoring)
+            {
+                Log.Information("实时监控：手动停止主动上报");
+                await StopAsync();
+                return;
+            }
+
+            if (!_uds.Running)
+            {
+                MonitorStatus = "链路未连接：请先连接串口/蓝牙，再手动开启主动上报";
+                Log.Warning("实时监控：手动开启主动上报失败，链路未连接");
+                return;
+            }
+
+            Log.Information("实时监控：手动开启主动上报");
+            int result = await StartWithRetryAsync(2, 500, ManualUploadDeadlineMs);
+            if (result == 0)
+            {
+                MonitorStatus = "主动上报已手动开启";
+            }
+            else if (result == RESULT_START_TIMEOUT)
+            {
+                MonitorStatus = "手动开启超时，已放弃（实时信息显示 FF）";
+            }
+            else
+            {
+                MonitorStatus = $"手动开启失败（返回 {result}）";
+            }
+        }
+
+        /// <summary>手动开启的总时限（毫秒），与测试流程的 15s 时限一致。</summary>
+        private const int ManualUploadDeadlineMs = 15000;
 
         /// <summary>
         /// 下发 2C 定义动态 DID + 2A 开启主动上传，并启动周期帧接收循环。
