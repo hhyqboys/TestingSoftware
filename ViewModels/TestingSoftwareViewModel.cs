@@ -1364,8 +1364,14 @@ namespace TestingSoftware.ViewModels
                 {
                     SetConnectionState(true);
 
-                    // 自动连接成功后同样自动开启实时监控（失败重试 3 次，间隔 500ms）
-                    await Monitor.StartWithRetryAsync();
+                    // 自动连接成功后同样自动开启实时监控（失败重试 3 次，间隔 500ms）；
+                    // 总时限 15s，超时就放弃，不阻塞后续测试流程
+                    int autoMonitorResult = await Monitor.StartWithRetryAsync(3, 500, ActiveUploadStartDeadlineMs);
+                    if (autoMonitorResult == RealtimeMonitorViewModel.RESULT_START_TIMEOUT)
+                    {
+                        TestStatusInfo = "主动上报 15s 内未开启成功，已放弃（实时信息显示 FF），测试继续";
+                        Log.Warning("开始/复测前自动连接：主动上报 15s 内未开启成功，已放弃，继续后续流程");
+                    }
                 }
                 else
                 {
@@ -1379,7 +1385,7 @@ namespace TestingSoftware.ViewModels
             {
                 if (string.IsNullOrEmpty(SelectedSerialPort))
                 {
-                    var defaultPort = SerialPortList.FirstOrDefault();
+                    var defaultPort = SerialPortScanner.PickPreferred(SerialPortList) ?? SerialPortList.FirstOrDefault();
                     if (defaultPort != null) SelectedSerialPort = defaultPort;
                 }
 
@@ -1732,6 +1738,9 @@ namespace TestingSoftware.ViewModels
         /// <summary>IO 步进（AO 阶梯输出）每级最小间隔（毫秒）：配置小于该值时按该值执行。</summary>
         private const int MinIoStepIntervalMs = 800;
 
+        /// <summary>开始测试时开启主动上报的总时限（毫秒）：超过就放弃开启，提示后继续走测试流程。</summary>
+        private const int ActiveUploadStartDeadlineMs = 15000;
+
         /// <summary>测试中重连最大尝试次数。</summary>
         private const int ReconnectAttempts = 3;
 
@@ -1802,7 +1811,8 @@ namespace TestingSoftware.ViewModels
                     {
                         SetConnectionState(true);
                         // 重新进扩展会话 + 恢复 2A 主动上传；监控起不来也不阻断任务链（转速判定会自动回退 22）
-                        int monitorResult = await Monitor.StartWithRetryAsync();
+                        // 同样限 15s：不能让"实时信息"在重连成功后把测试再拖住
+                        int monitorResult = await Monitor.StartWithRetryAsync(3, 500, ActiveUploadStartDeadlineMs);
                         Log.Information("测试中链路异常：第 {Attempt} 次重连成功（实时监控={Monitor}），继续测试", attempt, monitorResult);
 
                         // 3E80 保活循环在断链时已随 UDS 停止自然退出，这里重新拉起，避免 S3 会话超时
@@ -1987,8 +1997,14 @@ namespace TestingSoftware.ViewModels
                 {
                     SetConnectionState(true);
 
-                    // 自动连接成功后同样自动开启实时监控（失败重试 3 次，间隔 500ms）
-                    await Monitor.StartWithRetryAsync();
+                    // 自动连接成功后同样自动开启实时监控（失败重试 3 次，间隔 500ms）；
+                    // 总时限 15s，超时就放弃，不阻塞后续测试流程
+                    int autoMonitorResult = await Monitor.StartWithRetryAsync(3, 500, ActiveUploadStartDeadlineMs);
+                    if (autoMonitorResult == RealtimeMonitorViewModel.RESULT_START_TIMEOUT)
+                    {
+                        TestStatusInfo = "主动上报 15s 内未开启成功，已放弃（实时信息显示 FF），测试继续";
+                        Log.Warning("开始/复测前自动连接：主动上报 15s 内未开启成功，已放弃，继续后续流程");
+                    }
                 }
                 else
                 {
@@ -2003,7 +2019,7 @@ namespace TestingSoftware.ViewModels
             {
                 if (string.IsNullOrEmpty(SelectedSerialPort))
                 {
-                    var defaultPort = SerialPortList.FirstOrDefault();
+                    var defaultPort = SerialPortScanner.PickPreferred(SerialPortList) ?? SerialPortList.FirstOrDefault();
                     if (defaultPort != null) SelectedSerialPort = defaultPort;
                 }
                 if (!string.IsNullOrEmpty(SelectedSerialPort)) _modBusService.Start(SelectedSerialPort);
@@ -2051,10 +2067,17 @@ namespace TestingSoftware.ViewModels
                 {
                     // 正常情况下连接成功后已自动开启（此处会直接返回 0）；
                     // 若期间被关闭或首次未成功，这里再按 3 次重试兜底。
-                    int monitorResult = await Monitor.StartWithRetryAsync();
+                    // 总时限 15s：超时就放弃开启主动上报，给提示后继续走剩下的测试流程，
+                    // 不能让"实时信息"把整轮测试卡在开头上。转速判定会自动回退到 22 09-03。
+                    int monitorResult = await Monitor.StartWithRetryAsync(3, 500, ActiveUploadStartDeadlineMs);
                     if (monitorResult == 0)
                     {
                         Log.Information("实时监控已开启（动态 DID 主动上传）");
+                    }
+                    else if (monitorResult == RealtimeMonitorViewModel.RESULT_START_TIMEOUT)
+                    {
+                        TestStatusInfo = "主动上报 15s 内未开启成功，已放弃（实时信息显示 FF），测试继续";
+                        Log.Warning("主动上报 15s 内未开启成功，已放弃开启，继续执行测试流程");
                     }
                     else
                     {

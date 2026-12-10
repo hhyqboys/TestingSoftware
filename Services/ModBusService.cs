@@ -3,6 +3,7 @@ using Modbus.Device;
 using Modbus.Message;
 using Serilog;
 using System;
+using System.IO;
 using System.IO.Ports;
 
 namespace TestingSoftware.Services
@@ -34,13 +35,22 @@ namespace TestingSoftware.Services
                 Stop();
             }
             _portName = portName;
-            _serialPort = new SerialPort(portName, 9600);
+            _serialPort = new SerialPort(portName, 9600, Parity.None, 8, StopBits.One);
+            // USB 转串口（CH340/CP210x/FTDI）写操作要等驱动完成一次 USB 传输，100ms 太紧，
+            // 日志里"The write timed out"就是 NModbus 默认 100ms × 3 次重发打出来的。
+            _serialPort.Handshake = Handshake.None;
+            _serialPort.ReadTimeout = 1000;
+            _serialPort.WriteTimeout = 1000;
             _serialPort.Open();
             _modbusMaster = ModbusSerialMaster.CreateRtu(_serialPort);
-            _modbusMaster.Transport.WriteTimeout = 100;
-            _modbusMaster.Transport.ReadTimeout = 100;
+            _modbusMaster.Transport.WriteTimeout = 1000;
+            _modbusMaster.Transport.ReadTimeout = 500;
+            // 默认重发 3 次，模块不在时会把 1 次超时放大成 3 秒多；这里改成 1 次，由上层重试
+            _modbusMaster.Transport.Retries = 1;
+            _modbusMaster.Transport.WaitToRetryMilliseconds = 50;
 
             IsRunning = true;
+            Log.Information("IO 串口 {Port} 已打开（9600 8N1 WriteTimeout=1000 ReadTimeout=500）", portName);
         }
 
         public void Stop()
@@ -68,9 +78,9 @@ namespace TestingSoftware.Services
         /// 串口被外部/异常关闭后重开一次（用户要求：通讯失败若因串口关闭，先执行一次启动再重试）。
         /// </summary>
         /// <returns>重开成功且串口已打开返回 true。</returns>
-        public bool EnsureOpen()
+        public bool EnsureOpen(bool force = false)
         {
-            if (_serialPort != null && _serialPort.IsOpen)
+            if (!force && _serialPort != null && _serialPort.IsOpen)
             {
                 return true;
             }
@@ -83,11 +93,30 @@ namespace TestingSoftware.Services
 
             try
             {
-                Log.Warning("IO 串口 {Port} 已被关闭，重新打开后重试", _portName);
+                if (force)
+                {
+                    Log.Warning("IO 串口 {Port} 通讯异常（写入超时/设备无响应），关闭后重新打开再试一次", _portName);
+                }
+                else
+                {
+                    Log.Warning("IO 串口 {Port} 已被关闭，重新打开后重试", _portName);
+                }
+
                 Stop();
                 Start(_portName);
                 // USB 转串口刚打开时驱动需要短暂稳定，给 200ms 再重试，避免第一次写就超时
                 System.Threading.Thread.Sleep(200);
+                // 丢掉重开前排队的残留字节，避免第一次读拿到半帧
+                try
+                {
+                    _serialPort.DiscardInBuffer();
+                    _serialPort.DiscardOutBuffer();
+                }
+                catch (Exception ex)
+                {
+                    Log.Debug(ex, "IO 串口清空收发缓冲失败（忽略）");
+                }
+
                 bool ok = IsRunning && _serialPort != null && _serialPort.IsOpen;
                 if (ok) Log.Information("IO 串口 {Port} 重新打开成功", _portName);
                 else Log.Warning("IO 串口 {Port} 重新打开后仍未处于打开状态", _portName);
@@ -100,6 +129,38 @@ namespace TestingSoftware.Services
             }
         }
 
+        /// <summary>
+        /// 异常是否属于"串口句柄还在但已经写不进去"这一类的硬件/驱动故障：
+        /// USB-RS485 被拔掉、USB 口被挂起、驱动把句柄判死时，SerialPort 抛的不是 port is closed，
+        /// 而是 The write timed out / The device does not recognize the command / 信号灯已超时。
+        /// 这类异常必须关掉端口重开才能恢复，单纯重发没用。
+        /// </summary>
+        private static bool IsTransientIoError(Exception ex)
+        {
+            if (ex is TimeoutException || ex is IOException) return true;
+
+            string message = ex.Message;
+            return message.Contains("write timed out", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("The I/O operation has been aborted", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("device does not recognize the command", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("semaphore timeout", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("Access is denied", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("信号灯已超时", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("处于挂起状态", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>把底层异常翻成现场能看懂的话，避免日志里只剩一句英文。</summary>
+        private string BuildFailMessage(Exception ex)
+        {
+            string message = ex.Message;
+            if (IsTransientIoError(ex))
+            {
+                return $"{message}（IO 模块无响应：请检查 USB-RS485 是否插好、串口 {_portName} 是否选错或已被别的程序占用）";
+            }
+
+            return message;
+        }
+
         /// <summary>异常是否属于“串口已关闭”这一类（可重开重试）。</summary>
         private bool IsPortClosed(Exception ex)
         {
@@ -110,52 +171,84 @@ namespace TestingSoftware.Services
                 || ex.Message.Contains("端口已关闭");
         }
 
-        /// <summary>执行一次 ModBus 操作；串口被关闭时重开端口再重试一次。</summary>
+        /// <summary>
+        /// 执行一次 ModBus 操作：串口被关闭 → 重开引脚重试；写入超时/设备无响应 → 强制重开串口再试。
+        /// 两条路径各只重试一次，避免模块真不在时把 1 次失败拖成十几秒。
+        /// </summary>
         private void Execute(Action action, string failPrefix)
         {
             try
             {
                 action();
-            }
-            catch (Exception ex) when (IsPortClosed(ex) && EnsureOpen())
-            {
-                // 已经重开成功，重试一次
-                try
-                {
-                    action();
-                }
-                catch (Exception retryEx)
-                {
-                    throw new Exception(failPrefix + retryEx.Message);
-                }
+                return;
             }
             catch (Exception ex)
             {
-                throw new Exception(failPrefix + ex.Message);
+                if (IsPortClosed(ex) && EnsureOpen())
+                {
+                    // 已经重开成功，重试一次
+                    try
+                    {
+                        action();
+                        return;
+                    }
+                    catch (Exception retryEx)
+                    {
+                        throw new Exception(failPrefix + BuildFailMessage(retryEx));
+                    }
+                }
+
+                if (IsTransientIoError(ex) && EnsureOpen(true))
+                {
+                    try
+                    {
+                        action();
+                        return;
+                    }
+                    catch (Exception retryEx)
+                    {
+                        throw new Exception(failPrefix + BuildFailMessage(retryEx));
+                    }
+                }
+
+                throw new Exception(failPrefix + BuildFailMessage(ex));
             }
         }
 
-        /// <summary>执行一次带返回值的 ModBus 操作；串口被关闭时重开端口再重试一次。</summary>
+        /// <summary>执行一次带返回值的 ModBus 操作；失败处理同上。</summary>
         private T Execute<T>(Func<T> action, string failPrefix)
         {
             try
             {
                 return action();
             }
-            catch (Exception ex) when (IsPortClosed(ex) && EnsureOpen())
-            {
-                try
-                {
-                    return action();
-                }
-                catch (Exception retryEx)
-                {
-                    throw new Exception(failPrefix + retryEx.Message);
-                }
-            }
             catch (Exception ex)
             {
-                throw new Exception(failPrefix + ex.Message);
+                if (IsPortClosed(ex) && EnsureOpen())
+                {
+                    try
+                    {
+                        return action();
+                    }
+                    catch (Exception retryEx)
+                    {
+                        throw new Exception(failPrefix + BuildFailMessage(retryEx));
+                    }
+                }
+
+                if (IsTransientIoError(ex) && EnsureOpen(true))
+                {
+                    try
+                    {
+                        return action();
+                    }
+                    catch (Exception retryEx)
+                    {
+                        throw new Exception(failPrefix + BuildFailMessage(retryEx));
+                    }
+                }
+
+                throw new Exception(failPrefix + BuildFailMessage(ex));
             }
         }
 

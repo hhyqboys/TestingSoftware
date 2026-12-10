@@ -400,11 +400,19 @@ namespace TestingSoftware.ViewModels
         /// <returns>0 成功，其它为失败。</returns>
         public async Task<int> StartAsync()
         {
+            return await StartAsync(0);
+        }
+
+        /// <summary>
+        /// 带时限的开启：超过 deadlineMs（绝对毫秒，0 表示不限）就放弃，避免测试被卡在开启流程里。
+        /// </summary>
+        public async Task<int> StartAsync(long deadlineMs)
+        {
             await _lifecycleLock.WaitAsync();
             try
             {
                 if (IsMonitoring) return 0;
-                return await StartCoreAsync();
+                return await StartCoreAsync(deadlineMs);
             }
             finally
             {
@@ -412,9 +420,32 @@ namespace TestingSoftware.ViewModels
             }
         }
 
-        /// <summary>真正的开启流程；调用方必须已持有 _lifecycleLock。</summary>
-        private async Task<int> StartCoreAsync()
+        /// <summary>超过开启时限时返回的结果码（调用方据此提示并继续测试）。</summary>
+        public const int RESULT_START_TIMEOUT = -6;
+
+        /// <summary>
+        /// 检查是否已过开启时限；过了就打一条可追溯的日志并返回 true。
+        /// </summary>
+        private bool DeadlineHit(long deadlineMs, string where)
         {
+            if (deadlineMs <= 0 || HighResolutionTimer.Milliseconds < deadlineMs)
+            {
+                return false;
+            }
+
+            MonitorStatus = "主动上报开启超时，已放弃（实时信息显示 FF）";
+            Log.Warning("实时监控：{Where} 处已超过开启时限，放弃开启主动上传，测试流程继续", where);
+            return true;
+        }
+
+        /// <summary>真正的开启流程；调用方必须已持有 _lifecycleLock。</summary>
+        private async Task<int> StartCoreAsync(long deadlineMs = 0)
+        {
+            if (DeadlineHit(deadlineMs, "开始"))
+            {
+                return RESULT_START_TIMEOUT;
+            }
+
             // 蓝牙已连上时 UDS 接收任务可能还没起，这里补一次启动，保证能收到 2A 周期帧。
             if (!_uds.Running)
             {
@@ -447,11 +478,21 @@ namespace TestingSoftware.ViewModels
                     _sessionPrepared = _uds.Running;
                 }
 
+                if (DeadlineHit(deadlineMs, "进扩展会话后"))
+                {
+                    return RESULT_START_TIMEOUT;
+                }
+
                 // 先复位下位机可能残留的周期上报与动态定义，避免长度/顺序错位；
                 // 本轮上报已确认在跑时不要复位，否则和随后的 2A 互相打架。
                 if (!_uploadStarted)
                 {
                     await ResetPeriodDidAsync();
+                }
+
+                if (DeadlineHit(deadlineMs, "复位旧周期上报后"))
+                {
+                    return RESULT_START_TIMEOUT;
                 }
 
                 // 1) 由监控通道重新构建动态 DID，并下发 2C（defineDataByDataIdentifier）。
@@ -460,6 +501,11 @@ namespace TestingSoftware.ViewModels
                 int result;
                 while (true)
                 {
+                    if (DeadlineHit(deadlineMs, "下发 2C 定义前"))
+                    {
+                        return RESULT_START_TIMEOUT;
+                    }
+
                     _dynamicDid.Clear();
                     foreach (var signal in Signals)
                     {
@@ -508,6 +554,12 @@ namespace TestingSoftware.ViewModels
                 // 2) 先把 Uds 的周期帧过滤标识设为动态 DID 低字节，
                 //    否则 2A 周期帧会被当成普通应答塞进请求队列，污染后续 22 请求的应答。
                 _uds.Pid = (byte)(DYNAMIC_DID & 0xFF);
+
+                if (DeadlineHit(deadlineMs, "下发 2A 开启前"))
+                {
+                    _uds.Pid = 0;
+                    return RESULT_START_TIMEOUT;
+                }
 
                 // 3) 下发 2A 以快速率开启下位机主动上传。
                 //    本轮已经拿到过 6A（下位机正在上报）就不要再发一次：上报洪水期再发 2A 抢不到应答，
@@ -566,15 +618,26 @@ namespace TestingSoftware.ViewModels
         /// </summary>
         /// <param name="retryCount">重试次数（不含首次尝试）。</param>
         /// <param name="intervalMs">每次重试前的等待时间（毫秒）。</param>
+        /// <param name="deadlineMs">总时限（毫秒，0 表示不限）；超过就放弃并返回 <see cref="RESULT_START_TIMEOUT"/>。</param>
         /// <returns>0 表示最终成功，其它为最后一次失败码。</returns>
-        public async Task<int> StartWithRetryAsync(int retryCount = 3, int intervalMs = 500)
+        public async Task<int> StartWithRetryAsync(int retryCount = 3, int intervalMs = 500, int deadlineMs = 0)
         {
-            int result = await StartAsync();
+            long deadline = deadlineMs > 0 ? HighResolutionTimer.Milliseconds + deadlineMs : 0;
+
+            int result = await StartAsync(deadline);
             if (result == 0) return 0;
+            if (result == RESULT_START_TIMEOUT) return result;
 
             for (int attempt = 1; attempt <= retryCount; attempt++)
             {
                 if (IsMonitoring) return 0;
+
+                if (deadline > 0 && HighResolutionTimer.Milliseconds + intervalMs >= deadline)
+                {
+                    MonitorStatus = "主动上报开启超时，已放弃（实时信息显示 FF）";
+                    Log.Warning("实时监控：开启时限已到（已重试 {Attempt} 次），放弃开启主动上传，测试流程继续", attempt - 1);
+                    return RESULT_START_TIMEOUT;
+                }
 
                 Log.Warning($"实时监控：开启失败（返回 {result}），{intervalMs}ms 后进行第 {attempt}/{retryCount} 次重试");
                 MonitorStatus = $"主动上传开启失败（返回 {result}），第 {attempt}/{retryCount} 次重试中…";
@@ -584,12 +647,14 @@ namespace TestingSoftware.ViewModels
                 // 连接已断开就没必要继续重试
                 if (!_uds.Running) break;
 
-                result = await StartAsync();
+                result = await StartAsync(deadline);
                 if (result == 0)
                 {
                     Log.Information($"实时监控：第 {attempt} 次重试成功");
                     return 0;
                 }
+
+                if (result == RESULT_START_TIMEOUT) return result;
             }
 
             MonitorStatus = $"主动上传开启失败（返回 {result}），已重试 {retryCount} 次";
@@ -919,6 +984,9 @@ namespace TestingSoftware.ViewModels
             {
                 return;
             }
+
+            // FF → 真实值这一次切换打一条日志：定位"到底帧有没有到、5 个通道解出来是什么"
+            bool recoveringFromInvalid = !_dataValid;
             _dataValid = true;
 
             long now = HighResolutionTimer.Milliseconds;
@@ -976,6 +1044,13 @@ namespace TestingSoftware.ViewModels
             if (speedRangeChanged) OnPropertyChanged(nameof(MotorSpeedMaximum));
             if (faultChanged) RefreshFaultItems();
             if (historicalFaultChanged) RefreshHistoricalFaultItems();
+
+            if (recoveringFromInvalid)
+            {
+                Log.Information(
+                    "实时监控：收到有效帧，FF 取消 → 母线 {Bus:F1}A / 转速 {Speed:F0}RPM / 温度 {Temp:F1}℃ / 故障 0x{Fault:X4} / 历史故障 0x{Historical:X4}",
+                    _busCurrent, _motorSpeed, _motorTemperature, _faultCode, _historicalFaultCode);
+            }
         }
 
         /// <summary>
