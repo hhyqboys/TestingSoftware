@@ -68,6 +68,9 @@ namespace TestingSoftware.ViewModels
         private readonly McuSecurityService _securityService;
         private readonly DynamicDataIdentifier _dynamicDid = new DynamicDataIdentifier();
 
+        /// <summary>逐帧实时数据 CSV 记录器（按蓝牙地址 + SN 命名）。</summary>
+        private readonly RealtimeCsvLogger _csvLogger = new RealtimeCsvLogger();
+
         private CancellationTokenSource? _cts;
         private Task? _rxTask;
 
@@ -478,6 +481,73 @@ namespace TestingSoftware.ViewModels
         }
 
         /// <summary>
+        /// 设置实时数据 CSV 的记录上下文（蓝牙地址 + SN）。
+        /// MAC 或 SN 变化即换新文件，文件名为 <c>RT_{MAC}_{SN}_{时间}.csv</c>。
+        /// </summary>
+        public void SetCsvContext(string bluetoothAddress, string sn)
+        {
+            _csvLogger.SetContext(bluetoothAddress, sn);
+            Log.Information("实时监控：CSV 记录上下文 MAC={Mac} SN={Sn}", bluetoothAddress, sn);
+        }
+
+        /// <summary>当前实时数据 CSV 文件（未产生数据时为空串）。</summary>
+        public string CsvFilePath => _csvLogger.CurrentFilePath;
+
+        /// <summary>
+        /// 记录一条测试流程事件（开始测试 / 测试成功 / 测试失败）。
+        /// 只入队，不写盘，不占测试时间。
+        /// </summary>
+        public void CsvEvent(string eventName, string detail)
+        {
+            _csvLogger.AppendEvent(eventName, detail);
+        }
+
+        /// <summary>关闭 CSV 文件（换 SN / 退出程序时调用）。</summary>
+        public void CloseCsv()
+        {
+            _csvLogger.Flush();
+            _csvLogger.Close();
+        }
+
+        /// <summary>
+        /// 把当前一帧写入 CSV（接收线程调用，不经过 UI 限频，时间戳精确到毫秒）。
+        /// </summary>
+        private void AppendCsvRow()
+        {
+            try
+            {
+                long frameIndex = Interlocked.Read(ref _frameCount);
+                uint fault = (uint)Math.Max(0, (long)ToDouble(FaultCodeSignal));
+                uint historicalFault = (uint)Math.Max(0, (long)ToDouble(HistoricalFaultCodeSignal));
+
+                _csvLogger.Append(
+                    frameIndex,
+                    ToDouble(BusCurrentSignal),
+                    ToDouble(MotorSpeedSignal),
+                    ToDouble(MotorTemperatureSignal),
+                    fault,
+                    historicalFault,
+                    ToDouble(IqCurrentSignal),
+                    ToDouble(IdCurrentSignal),
+                    _phaseCurrentFromFrame());
+            }
+            catch (Exception ex)
+            {
+                Log.Debug(ex, "实时监控：写入实时数据 CSV 失败");
+            }
+        }
+
+        /// <summary>用当前帧解析出的 Iq/Id 现算相电流，避免依赖 UI 线程上的限频值。</summary>
+        private double _phaseCurrentFromFrame()
+        {
+            double iq = ToDouble(IqCurrentSignal);
+            double id = ToDouble(IdCurrentSignal);
+            if (double.IsNaN(iq) || double.IsInfinity(iq)) iq = 0;
+            if (double.IsNaN(id) || double.IsInfinity(id)) id = 0;
+            return Math.Sqrt(iq * iq + id * id);
+        }
+
+        /// <summary>
         /// 切换监控状态。
         /// </summary>
         public async Task ToggleAsync()
@@ -863,8 +933,12 @@ namespace TestingSoftware.ViewModels
             bool wasMonitoring = IsMonitoring;
             IsMonitoring = false;
 
-            // 停止/断连后界面不再显示旧数据：帧率与四项实时值统一置 FF
-            InvalidateData("已停止主动上传");
+            // 主动停止上报后保留最后一次实时数据（含曲线），不再置 FF、不再清空图表；
+            // 真正的断连 / 数据超时仍由 ResetStatistics 与新鲜度看门狗负责清空。
+            if (wasMonitoring)
+            {
+                Log.Information("实时监控：已停止主动上传，保留最后一次实时数据（不置 FF）");
+            }
 
             // 上报已被 2A(STOP) 关掉，下次开启需要重新下发 2A
             _uploadStarted = false;
@@ -995,7 +1069,10 @@ namespace TestingSoftware.ViewModels
                     Interlocked.Increment(ref _frameCount);
                     Interlocked.Increment(ref _pendingFrames);
                     _lastFrameMs = HighResolutionTimer.Milliseconds;
+
+                    // 先刷新界面，再入队落盘：界面响应优先，CSV 写入由后台线程完成
                     NotifyUiIfDue();
+                    AppendCsvRow();
                 }
                 catch (OperationCanceledException)
                 {
@@ -1046,10 +1123,12 @@ namespace TestingSoftware.ViewModels
         }
 
         /// <summary>
-        /// 数据新鲜度检查（500ms 一次）：超时没有新帧就把数据置为无效（显示 FF）。
+        /// 数据新鲜度检查（500ms 一次）：监控中超过时限没有新帧才置为无效（显示 FF）；
+        /// 已主动停止上报时保留最后一次数据，不做超时清理。
         /// </summary>
         private void CheckDataFreshness()
         {
+            if (!IsMonitoring) return;
             if (!_dataValid) return;
 
             long now = HighResolutionTimer.Milliseconds;

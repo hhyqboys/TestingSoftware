@@ -1197,6 +1197,7 @@ namespace TestingSoftware.ViewModels
                 {
                     Status = -1;
                     TestStatusInfo = "自动连接电控设备失败";
+                    Monitor.CsvEvent("测试失败", "自动连接电控设备失败");
                     Log.Warning("扫码MAC {Mac} 自动连接失败，返回 {Result}", macHex, result);
                 }
                 ChangeUI();
@@ -1357,6 +1358,10 @@ namespace TestingSoftware.ViewModels
                 TestStatusInfo = $"请先选择电控设备";
                 return;
             }
+
+            // 实时数据 CSV：按蓝牙地址 + SN 归档（本次测试的每一帧逐条落盘）
+            Monitor.SetCsvContext(BluetoothViewAdapter.SelectedSlaveDevInfo.Address, ScanSn);
+            Monitor.CsvEvent("开始测试", $"任务数 {VisibleJobs.Count}");
             if (!BluetoothViewAdapter.Running)
             {
                 var result = await ConnectAsync();
@@ -1377,6 +1382,7 @@ namespace TestingSoftware.ViewModels
                 {
                     Status = -1;
                     TestStatusInfo = "自动连接电控设备失败";
+                    Monitor.CsvEvent("测试失败", "自动连接电控设备失败");
                     return;
                 }
             }
@@ -1613,6 +1619,11 @@ namespace TestingSoftware.ViewModels
             if (isFinal && !job.TestRecorded)
             {
                 job.TestRecorded = true;
+
+                // 实时数据 CSV 同步记一条终态事件（只入队，不影响落库与界面）
+                string csvEvent = status == 2 ? "测试成功" : (status == -1 ? "测试失败" : "测试手动停止");
+                Monitor.CsvEvent(csvEvent, $"{job.JobName} {info}".Trim());
+
                 OnDeviceTestFinished(ScanSn,
                     BluetoothViewAdapter.SelectedSlaveDevInfo.Address,
                     status == 2, info ?? string.Empty);
@@ -1990,6 +2001,10 @@ namespace TestingSoftware.ViewModels
                 return;
             }
 
+            // 实时数据 CSV：按蓝牙地址 + SN 归档（本次测试的每一帧逐条落盘）
+            Monitor.SetCsvContext(BluetoothViewAdapter.SelectedSlaveDevInfo.Address, ScanSn);
+            Monitor.CsvEvent("开始测试", $"任务数 {VisibleJobs.Count}");
+
             if (!BluetoothViewAdapter.Running)
             {
                 var result = await ConnectAsync();
@@ -2010,6 +2025,7 @@ namespace TestingSoftware.ViewModels
                 {
                     Status = -1;
                     TestStatusInfo = "自动连接电控设备失败";
+                    Monitor.CsvEvent("测试失败", "自动连接电控设备失败");
                     return;
                 }
             }
