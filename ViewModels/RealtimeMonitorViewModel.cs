@@ -39,13 +39,20 @@ namespace TestingSoftware.ViewModels
         /// <summary>
         /// 监控通道使用的源 DID 及其数据类型。
         /// 母线电流 0x909(S16/A)、转速 0x903(S16/RPM)、电机温度 0x901(S16/Celsius)、
-        /// 当前故障码 0x722(U16 位掩码)、历史故障码 0x703(U16 位掩码)。
+        /// 当前故障码 0x722(U16 位掩码)、历史故障码 0x703(U16 位掩码)、
+        /// 电流 0x713(S16/A，Offset1=Iq，Offset3=Id)。
         /// </summary>
         public const UInt16 DID_BUS_CURRENT = 0x909;
         public const UInt16 DID_MOTOR_SPEED = 0x903;
         public const UInt16 DID_MOTOR_TEMPERATURE = 0x901;
         public const UInt16 DID_FAULT_CODE = 0x722;
         public const UInt16 DID_HISTORICAL_FAULT_CODE = 0x703;
+
+        /// <summary>相电流（Iq/Id 合成）所用源 DID：0x0713，Offset1=Iq，Offset3=Id。</summary>
+        public const UInt16 DID_PHASE_CURRENT = 0x713;
+
+        /// <summary>相电流曲线保留的采样点数（100ms 一帧 ≈ 30 秒窗口）。</summary>
+        private const int PhaseCurrentHistoryCapacity = 300;
 
         /// <summary>
         /// UI 刷新最小间隔（下位机上报速率远高于屏幕刷新，必须限频，否则会压垮 UI 线程）。
@@ -90,11 +97,18 @@ namespace TestingSoftware.ViewModels
         private double _busCurrent;
         private double _motorSpeed;
         private double _motorTemperature;
+        private double _iqCurrent;
+        private double _idCurrent;
+        private double _phaseCurrent;
+        private double _phaseCurrentPeak;
         private uint _faultCode;
         private uint _historicalFaultCode;
 
         /// <summary>历史故障通道是否参与 2C 定义；固件不认 0x0703 时置 false，下次连接重试。</summary>
         private bool _historicalFaultChannelEnabled = true;
+
+        /// <summary>Iq/Id（0x0713）通道是否参与 2C 定义；固件不认 0x0713 时置 false，下次连接重试。</summary>
+        private bool _phaseCurrentChannelEnabled = true;
 
         /// <summary>母线电流历史峰值（只增不减，用于锁定仪表量程）。</summary>
         private double _busCurrentPeak;
@@ -104,6 +118,9 @@ namespace TestingSoftware.ViewModels
 
         /// <summary>母线电流量程余量（A）：量程 = 峰值 + 30。</summary>
         private const double BusCurrentMargin = 30d;
+
+        /// <summary>相电流曲线量程余量（A）：量程 = 峰值 + 5。</summary>
+        private const double PhaseCurrentMargin = 5d;
 
         /// <summary>转速量程余量（RPM）：量程 = 峰值 + 200。</summary>
         private const double MotorSpeedMargin = 200d;
@@ -158,6 +175,16 @@ namespace TestingSoftware.ViewModels
         public SignalViewModel HistoricalFaultCodeSignal { get; }
 
         /// <summary>
+        /// Iq 电流监控通道（0x0713，Offset 1）。
+        /// </summary>
+        public SignalViewModel IqCurrentSignal { get; }
+
+        /// <summary>
+        /// Id 电流监控通道（0x0713，Offset 3）。
+        /// </summary>
+        public SignalViewModel IdCurrentSignal { get; }
+
+        /// <summary>
         /// 参与动态 DID 定义的全部通道，顺序即上报解析顺序。
         /// </summary>
         public List<SignalViewModel> Signals { get; } = new List<SignalViewModel>();
@@ -177,6 +204,11 @@ namespace TestingSoftware.ViewModels
         /// </summary>
         public ObservableCollection<string> HistoricalFaultItems { get; } = new ObservableCollection<string>();
 
+        /// <summary>
+        /// 相电流曲线采样点（A，√(Iq²+Id²)），保留最近 <see cref="PhaseCurrentHistoryCapacity"/> 个点。
+        /// </summary>
+        public ObservableCollection<double> PhaseCurrentHistory { get; } = new ObservableCollection<double>();
+
         public RealtimeMonitorViewModel(UdsService uds, McuSecurityService securityService)
         {
             _uds = uds;
@@ -187,6 +219,9 @@ namespace TestingSoftware.ViewModels
             MotorTemperatureSignal = CreateSignal(DID_MOTOR_TEMPERATURE, "电机温度", "Celsius", SignalModel.S16);
             FaultCodeSignal = CreateSignal(DID_FAULT_CODE, "故障码", "N/A", SignalModel.U16);
             HistoricalFaultCodeSignal = CreateSignal(DID_HISTORICAL_FAULT_CODE, "历史故障码", "N/A", SignalModel.U16);
+            // 同一 DID 内两路信号：Iq 在 Offset 1、Id 在 Offset 3，Length 各 2 字节（S16）
+            IqCurrentSignal = CreateSignal(DID_PHASE_CURRENT, "Iq 电流", "A", SignalModel.S16, offset: 1);
+            IdCurrentSignal = CreateSignal(DID_PHASE_CURRENT, "Id 电流", "A", SignalModel.S16, offset: 3);
 
             Signals.Add(BusCurrentSignal);
             Signals.Add(MotorSpeedSignal);
@@ -194,6 +229,8 @@ namespace TestingSoftware.ViewModels
             Signals.Add(FaultCodeSignal);
             // 新通道追加在末尾：2C 动态 DID 每次开启监控都会按当前列表重建，顺序变化不影响旧帧解析
             Signals.Add(HistoricalFaultCodeSignal);
+            Signals.Add(IqCurrentSignal);
+            Signals.Add(IdCurrentSignal);
 
             // 使用出厂默认标定参数（工程加载后会用工程里的 RShunt/Aop 覆盖）。
             Configure(null);
@@ -225,6 +262,11 @@ namespace TestingSoftware.ViewModels
                 OnPropertyChanged(nameof(ToggleButtonText));
             }
         }
+
+        /// <summary>
+        /// 实时数据是否有效（供曲线控件做 FF 判断）。
+        /// </summary>
+        public bool DataValid => _dataValid;
 
         /// <summary>
         /// 监控按钮文字。
@@ -295,6 +337,42 @@ namespace TestingSoftware.ViewModels
         /// 是否存在历史故障（用于界面告警着色）；数据无效时不报警。
         /// </summary>
         public bool HasHistoricalFault => _historicalFaultChannelEnabled && _dataValid && _historicalFaultCode != 0;
+
+        /// <summary>
+        /// 相电流显示值（A，√(Iq²+Id²)）；通道未启用显示 N/A，数据无效（断连 / 超时）显示 FF。
+        /// </summary>
+        public string PhaseCurrentText => !_phaseCurrentChannelEnabled
+            ? "N/A"
+            : (_dataValid ? $"{_phaseCurrent:F2}" : StaleText);
+
+        /// <summary>
+        /// Iq 电流显示值（A）；通道未启用显示 N/A，数据无效（断连 / 超时）显示 FF。
+        /// </summary>
+        public string IqCurrentText => !_phaseCurrentChannelEnabled
+            ? "N/A"
+            : (_dataValid ? $"{_iqCurrent:F2}" : StaleText);
+
+        /// <summary>
+        /// Id 电流显示值（A）；通道未启用显示 N/A，数据无效（断连 / 超时）显示 FF。
+        /// </summary>
+        public string IdCurrentText => !_phaseCurrentChannelEnabled
+            ? "N/A"
+            : (_dataValid ? $"{_idCurrent:F2}" : StaleText);
+
+        /// <summary>
+        /// 相电流曲线是否可显示真实数值（通道启用且数据有效）。
+        /// </summary>
+        public bool PhaseCurrentValid => _phaseCurrentChannelEnabled && _dataValid;
+
+        /// <summary>
+        /// 相电流曲线当前值（A）；数据无效时归零。
+        /// </summary>
+        public double PhaseCurrentValue => _dataValid ? _phaseCurrent : 0;
+
+        /// <summary>
+        /// 相电流曲线量程上限（A）：历史峰值 + 5，只增不减。
+        /// </summary>
+        public double PhaseCurrentMaximum => Math.Max(PhaseCurrentMargin, Math.Ceiling(_phaseCurrentPeak + PhaseCurrentMargin));
 
         /// <summary>
         /// 上报速率显示；数据无效时显示 FF。
@@ -514,6 +592,11 @@ namespace TestingSoftware.ViewModels
                             continue;
                         }
 
+                        if ((signal == IqCurrentSignal || signal == IdCurrentSignal) && !_phaseCurrentChannelEnabled)
+                        {
+                            continue;
+                        }
+
                         _dynamicDid.AddSignal(signal);
                     }
 
@@ -529,6 +612,17 @@ namespace TestingSoftware.ViewModels
                     if (result == 0)
                     {
                         break;
+                    }
+
+                    if (_phaseCurrentChannelEnabled)
+                    {
+                        _phaseCurrentChannelEnabled = false;
+                        Log.Warning("实时监控：2C 带上 Iq/Id(0x0713)定义失败(返回 {Result})，摘掉该通道后重试", result);
+                        OnPropertyChanged(nameof(PhaseCurrentText));
+                        OnPropertyChanged(nameof(IqCurrentText));
+                        OnPropertyChanged(nameof(IdCurrentText));
+                        OnPropertyChanged(nameof(PhaseCurrentValid));
+                        continue;
                     }
 
                     if (_historicalFaultChannelEnabled)
@@ -549,6 +643,11 @@ namespace TestingSoftware.ViewModels
                 if (!_historicalFaultChannelEnabled)
                 {
                     Log.Warning("实时监控：历史故障(0x0703)通道未启用，界面显示 N/A");
+                }
+
+                if (!_phaseCurrentChannelEnabled)
+                {
+                    Log.Warning("实时监控：Iq/Id(0x0713)通道未启用，相电流显示 N/A");
                 }
 
                 // 2) 先把 Uds 的周期帧过滤标识设为动态 DID 低字节，
@@ -865,6 +964,8 @@ namespace TestingSoftware.ViewModels
             _historicalFaultCode = 0;
             // 每次连接都重新尝试带上历史故障通道，避免一次失败后永久降级
             _historicalFaultChannelEnabled = true;
+            // Iq/Id 同理：一次定义失败不代表以后都不支持，下次连接重试
+            _phaseCurrentChannelEnabled = true;
 
             InvalidateData("连接重置");
 
@@ -922,6 +1023,12 @@ namespace TestingSoftware.ViewModels
                 {
                     HistoricalFaultItems.Clear();
                 }
+
+                // 相电流曲线同步清空，断连后不残留上一次的走势
+                if (PhaseCurrentHistory.Count > 0)
+                {
+                    PhaseCurrentHistory.Clear();
+                }
             }
 
             Dispatcher? dispatcher = Application.Current?.Dispatcher;
@@ -952,6 +1059,11 @@ namespace TestingSoftware.ViewModels
             OnPropertyChanged(nameof(BusCurrentValue));
             OnPropertyChanged(nameof(MotorSpeedValue));
             OnPropertyChanged(nameof(MotorTemperatureValue));
+            OnPropertyChanged(nameof(PhaseCurrentText));
+            OnPropertyChanged(nameof(IqCurrentText));
+            OnPropertyChanged(nameof(IdCurrentText));
+            OnPropertyChanged(nameof(PhaseCurrentValue));
+            OnPropertyChanged(nameof(DataValid));
             OnPropertyChanged(nameof(FrameRateText));
         }
 
@@ -1025,6 +1137,22 @@ namespace TestingSoftware.ViewModels
             bool historicalFaultChanged = historicalFault != _historicalFaultCode;
             _historicalFaultCode = historicalFault;
 
+            // 相电流 = √(Iq² + Id²)；两路都是 S16 经 A 标定后的安培值
+            _iqCurrent = ToDouble(IqCurrentSignal);
+            _idCurrent = ToDouble(IdCurrentSignal);
+            if (double.IsNaN(_iqCurrent) || double.IsInfinity(_iqCurrent)) _iqCurrent = 0;
+            if (double.IsNaN(_idCurrent) || double.IsInfinity(_idCurrent)) _idCurrent = 0;
+            _phaseCurrent = Math.Sqrt(_iqCurrent * _iqCurrent + _idCurrent * _idCurrent);
+
+            bool phaseRangeChanged = false;
+            if (_phaseCurrent > _phaseCurrentPeak)
+            {
+                _phaseCurrentPeak = _phaseCurrent;
+                phaseRangeChanged = true;
+            }
+
+            AppendPhaseCurrentSample(_phaseCurrent);
+
             OnPropertyChanged(nameof(BusCurrentText));
             OnPropertyChanged(nameof(MotorSpeedText));
             OnPropertyChanged(nameof(MotorTemperatureText));
@@ -1037,19 +1165,25 @@ namespace TestingSoftware.ViewModels
             OnPropertyChanged(nameof(HistoricalFaultCodeText));
             OnPropertyChanged(nameof(HistoricalFaultText));
             OnPropertyChanged(nameof(HasHistoricalFault));
+            OnPropertyChanged(nameof(PhaseCurrentText));
+            OnPropertyChanged(nameof(IqCurrentText));
+            OnPropertyChanged(nameof(IdCurrentText));
+            OnPropertyChanged(nameof(PhaseCurrentValue));
+            OnPropertyChanged(nameof(DataValid));
             OnPropertyChanged(nameof(FrameRateText));
             OnPropertyChanged(nameof(FrameCountText));
 
             if (busRangeChanged) OnPropertyChanged(nameof(BusCurrentMaximum));
             if (speedRangeChanged) OnPropertyChanged(nameof(MotorSpeedMaximum));
+            if (phaseRangeChanged) OnPropertyChanged(nameof(PhaseCurrentMaximum));
             if (faultChanged) RefreshFaultItems();
             if (historicalFaultChanged) RefreshHistoricalFaultItems();
 
             if (recoveringFromInvalid)
             {
                 Log.Information(
-                    "实时监控：收到有效帧，FF 取消 → 母线 {Bus:F1}A / 转速 {Speed:F0}RPM / 温度 {Temp:F1}℃ / 故障 0x{Fault:X4} / 历史故障 0x{Historical:X4}",
-                    _busCurrent, _motorSpeed, _motorTemperature, _faultCode, _historicalFaultCode);
+                    "实时监控：收到有效帧，FF 取消 → 母线 {Bus:F1}A / 转速 {Speed:F0}RPM / 温度 {Temp:F1}℃ / 故障 0x{Fault:X4} / 历史故障 0x{Historical:X4} / Iq {Iq:F2}A / Id {Id:F2}A / 相电流 {Phase:F2}A",
+                    _busCurrent, _motorSpeed, _motorTemperature, _faultCode, _historicalFaultCode, _iqCurrent, _idCurrent, _phaseCurrent);
             }
         }
 
@@ -1080,6 +1214,19 @@ namespace TestingSoftware.ViewModels
         }
 
         /// <summary>
+        /// 把一帧相电流压入曲线缓冲，超出容量时丢最早的采样点。
+        /// </summary>
+        private void AppendPhaseCurrentSample(double value)
+        {
+            while (PhaseCurrentHistory.Count >= PhaseCurrentHistoryCapacity)
+            {
+                PhaseCurrentHistory.RemoveAt(0);
+            }
+
+            PhaseCurrentHistory.Add(value);
+        }
+
+        /// <summary>
         /// 读取信号的数值；字符串类型或解析失败时返回 0。
         /// </summary>
         private static double ToDouble(SignalViewModel signal)
@@ -1096,7 +1243,7 @@ namespace TestingSoftware.ViewModels
             }
         }
 
-        private static SignalViewModel CreateSignal(UInt16 id, string name, string unit, int type)
+        private static SignalViewModel CreateSignal(UInt16 id, string name, string unit, int type, byte offset = 1)
         {
             SignalModel model = new SignalModel
             {
@@ -1104,7 +1251,7 @@ namespace TestingSoftware.ViewModels
                 Name = name,
                 Unit = unit,
                 Type = type,
-                Offset = 1
+                Offset = offset
             };
 
             return new SignalViewModel(model);

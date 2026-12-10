@@ -59,7 +59,12 @@ namespace TestingSoftware.ViewModels
             Offset = Signals[0].Offset;
             foreach (var signal in Signals)
             {
-                Length += signal.Length;
+                // 按“最远末端 - 组起点”算长度：信号之间允许有空洞，避免长度少算导致整帧错位
+                byte end = (byte)(signal.Offset + signal.Length - Offset);
+                if (end > Length)
+                {
+                    Length = end;
+                }
             }
 
             writer.Write(DiagService.Swap16(Id));

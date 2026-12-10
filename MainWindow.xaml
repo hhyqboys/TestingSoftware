@@ -490,6 +490,24 @@
                         </StackPanel>
                     </Border>
 
+                    <!--  相电流趋势（√(Iq²+Id²)），放在母线电流仪表上方  -->
+                    <StackPanel DockPanel.Dock="Top" Margin="0,0,0,6">
+                        <ctrl:TrendChart
+                            Height="108"
+                            Accent="#E8590C"
+                            Caption="相电流"
+                            IsValid="{Binding Monitor.PhaseCurrentValid}"
+                            Maximum="{Binding Monitor.PhaseCurrentMaximum}"
+                            Minimum="0"
+                            Unit="A"
+                            Value="{Binding Monitor.PhaseCurrentValue}"
+                            ValueFormat="F2"
+                            Values="{Binding Monitor.PhaseCurrentHistory}" />
+                        <TextBlock Margin="0,2,0,0" FontSize="11" Foreground="#7A8797">
+                            <Run Text="Iq " /><Run Text="{Binding Monitor.IqCurrentText, Mode=OneWay}" /><Run Text=" A    Id " /><Run Text="{Binding Monitor.IdCurrentText, Mode=OneWay}" /><Run Text=" A" />
+                        </TextBlock>
+                    </StackPanel>
+
                     <!--  三个仪表：占满剩余高度，按控件尺寸自适应绘制  -->
                     <Grid>
                         <Grid.RowDefinitions>
