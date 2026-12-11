@@ -1620,9 +1620,12 @@ namespace TestingSoftware.ViewModels
             {
                 job.TestRecorded = true;
 
-                // 实时数据 CSV 同步记一条终态事件（只入队，不影响落库与界面）
-                string csvEvent = status == 2 ? "测试成功" : (status == -1 ? "测试失败" : "测试手动停止");
-                Monitor.CsvEvent(csvEvent, $"{job.JobName} {info}".Trim());
+                // 实时数据 CSV 同步记一条任务结束事件（与“任务开始”配对，只入队，不影响落库与界面）
+                string resultText = status == 2 ? "通过" : (status == -1 ? "失败" : "手动停止");
+                string detail = string.IsNullOrWhiteSpace(info)
+                    ? $"{job.JobName} {resultText}"
+                    : $"{job.JobName} {resultText} {info.Trim()}";
+                Monitor.CsvEvent("任务结束", detail);
 
                 OnDeviceTestFinished(ScanSn,
                     BluetoothViewAdapter.SelectedSlaveDevInfo.Address,
@@ -2127,6 +2130,8 @@ namespace TestingSoftware.ViewModels
                     }
 
                     Log.Information($"执行任务开始:{job.JobName}");
+                    // 每个 Job 的起点在实时数据 CSV 里单记一条事件，便于按任务切片看曲线
+                    Monitor.CsvEvent("任务开始", $"[{jobIndex}] {job.JobName}");
                     JobStatusChanged(job, JOB_RUNNING);
                     await Task.Delay(job.StartDelayTimeMs, ct);
                     if (job.IsCan)
