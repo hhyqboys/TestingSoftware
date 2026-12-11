@@ -143,44 +143,49 @@ namespace TestingSoftware.ViewModels
         {
             get
             {
-                object result = string.Empty;
-                if (_model.Value != null)
-                {
-                    switch (_model.Type)
-                    {
-                        case SignalModel.U8:
-                            result = BitConverter.GetBytes(int.Parse(_model.Value))[0];
-                            break;
-
-                        case SignalModel.S16:
-                            result = Int16.Parse(_model.Value);
-                            break;
-
-                        case SignalModel.U16:
-                            result = UInt16.Parse(_model.Value);
-                            break;
-
-                        case SignalModel.S32:
-                            result = Int32.Parse(_model.Value);
-                            break;
-
-                        case SignalModel.U32:
-                            result = UInt32.Parse(_model.Value);
-                            break;
-                        case SignalModel.FLOAT:
-                            result = float.Parse(_model.Value);
-                            break;
-
-                        case SignalModel.BCD:
-                        case SignalModel.STR:
-                            break;
-
-                    }
-                    return result;
-                }
-                else
+                // _model.Value 是文本形态的原始值：这里要按类型还原。
+                // 注意 KeepRawFraction（如母线电压 0x717、LSB 0.01）存的是 "71.71199" 这种小数，
+                // 直接 UInt16.Parse 会抛 FormatException，把整帧上报数据都带崩，所以统一先按 double 解析再收敛。
+                if (_model.Value == null)
                 {
                     return _value;
+                }
+
+                if (!TryParseNumber(_model.Value, out double number))
+                {
+                    // 非数值（STRING / BCD / 枚举文本）：保持原有行为，返回空串
+                    return string.Empty;
+                }
+
+                switch (_model.Type)
+                {
+                    // 注意：每个分支单独 return，不能写成三元表达式——三元会把 (float) 和 (ushort) 统一成 float，
+                    // 整数型信号也会被塞成 float，影响按类型取值的地方。
+                    case SignalModel.U8:
+                        if (_model.KeepRawFraction) return (float)number;
+                        return (byte)Math.Clamp((long)Math.Round(number), byte.MinValue, byte.MaxValue);
+
+                    case SignalModel.S16:
+                        if (_model.KeepRawFraction) return (float)number;
+                        return (short)Math.Clamp((long)Math.Round(number), short.MinValue, short.MaxValue);
+
+                    case SignalModel.U16:
+                        if (_model.KeepRawFraction) return (float)number;
+                        return (ushort)Math.Clamp((long)Math.Round(number), ushort.MinValue, ushort.MaxValue);
+
+                    case SignalModel.S32:
+                        if (_model.KeepRawFraction) return (float)number;
+                        return (int)Math.Clamp((long)Math.Round(number), int.MinValue, int.MaxValue);
+
+                    case SignalModel.U32:
+                        if (_model.KeepRawFraction) return (float)number;
+                        return (uint)Math.Clamp((long)Math.Round(number), 0, uint.MaxValue);
+
+                    case SignalModel.FLOAT:
+                        return (float)number;
+
+                    default:
+                        return string.Empty;
                 }
             }
             set
@@ -188,12 +193,44 @@ namespace TestingSoftware.ViewModels
                 if (_value != value && value != null)
                 {
                     _value = value;
-                    _model.Value = _value.ToString();
+                    // 统一用不变文化写回文本，避免中文/德语等环境下小数点被写成逗号，反向解析时出错
+                    _model.Value = value is IFormattable formattable
+                        ? formattable.ToString(null, CultureInfo.InvariantCulture)
+                        : value.ToString();
                     MaxText = value;
                     MinText = value;
                 }
 
             }
+        }
+
+        /// <summary>
+        /// 宽松地把文本解析成数值：支持 0x0004 这类十六进制、不变文化（.）与当前文化（,）两种小数点。
+        /// </summary>
+        private static bool TryParseNumber(string? text, out double value)
+        {
+            value = 0;
+
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            string span = text.Trim();
+
+            if (span.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                if (long.TryParse(span.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out long hex))
+                {
+                    value = hex;
+                    return true;
+                }
+
+                return false;
+            }
+
+            return double.TryParse(span, NumberStyles.Any, CultureInfo.InvariantCulture, out value)
+                || double.TryParse(span, NumberStyles.Any, CultureInfo.CurrentCulture, out value);
         }
         private object _max = double.MaxValue;
         /// <summary>
@@ -212,7 +249,7 @@ namespace TestingSoftware.ViewModels
         {
             get
             {
-                if (_model.Table != null || (_max != null && double.TryParse(_max.ToString(), out double max) && max == double.MaxValue))
+                if (_model.Table != null || (_max != null && TryParseNumber(_max.ToString(), out double max) && max == double.MaxValue))
                 {
                     return string.Empty;
                 }
@@ -255,7 +292,7 @@ namespace TestingSoftware.ViewModels
             get
             {
 
-                if (_model.Table != null || (_min != null && double.TryParse(_min.ToString(), out double min) && min == double.MinValue))
+                if (_model.Table != null || (_min != null && TryParseNumber(_min.ToString(), out double min) && min == double.MinValue))
                 {
                     return string.Empty;
                 }
