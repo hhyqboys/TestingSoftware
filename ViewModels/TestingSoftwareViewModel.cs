@@ -2868,6 +2868,8 @@ namespace TestingSoftware.ViewModels
                 }
                 // 关闭实时监控（2A STOP + 2C 清除定义），再停协议栈
                 await Monitor.StopAsync();
+                // 本轮测试结束：刷盘并关闭实时数据 CSV，释放文件句柄（否则文件一直占用、Excel 打不开）
+                Monitor.CloseCsv();
                 await _udsService.StopAsync();
                 if (Status == JOB_PASS)
                 {
@@ -2890,6 +2892,8 @@ namespace TestingSoftware.ViewModels
             catch (OperationCanceledException)
             {
                 await Monitor.StopAsync();
+                // 手动停止 / 任务被新任务取消：同样要把 CSV 落盘并释放句柄
+                Monitor.CloseCsv();
 
                 if (_manualStopRequested)
                 {
@@ -2909,6 +2913,7 @@ namespace TestingSoftware.ViewModels
             catch (Exception ex)
             {
                 await Monitor.StopAsync();
+                Monitor.CloseCsv();
                 ChangeUI();
                 Log.Error(ex, "Job测试主任务异常");
                 _csvHelper.Update(BluetoothViewAdapter.SelectedSlaveDevInfo.Address, ScanSn, Status == JOB_PASS, $"Job测试主任务异常:{ex.Message}");

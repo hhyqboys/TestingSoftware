@@ -253,6 +253,16 @@ namespace TestingSoftware.ViewModels
         /// </summary>
         public ObservableCollection<double> BusVoltageHistory { get; } = new ObservableCollection<double>();
 
+        /// <summary>
+        /// 相电流曲线的采样时间，与 <see cref="PhaseCurrentHistory"/> 一一对应（X 轴时间刻度与悬停读数用）。
+        /// </summary>
+        public ObservableCollection<DateTime> PhaseCurrentTimes { get; } = new ObservableCollection<DateTime>();
+
+        /// <summary>
+        /// 母线电压曲线的采样时间，与 <see cref="BusVoltageHistory"/> 一一对应。
+        /// </summary>
+        public ObservableCollection<DateTime> BusVoltageTimes { get; } = new ObservableCollection<DateTime>();
+
         public RealtimeMonitorViewModel(UdsService uds, McuSecurityService securityService)
         {
             _uds = uds;
@@ -768,6 +778,18 @@ namespace TestingSoftware.ViewModels
                 // 1) 由监控通道重新构建动态 DID，并下发 2C（defineDataByDataIdentifier）。
                 //    历史故障（0x0703）属于后加通道：固件若不认这个源 DID 会把整条 2C 定义打回，
                 //    所以失败时先摘掉它重下一次，保证电流/转速/温度/实时故障不被一起拖死。
+                // 每次（重）连接都重新尝试带上全部通道：上一次连接因固件不认某个源 DID 而临时摘掉的通道，
+                // 这里要先恢复，再按本次 2C 的成败重新降级——顺序必须在 2C 之前，否则会出现
+                // “报文里已经没有该通道、界面却以为通道有效”的错位（相电流/母线电压只有 0 值、无曲线）。
+                _historicalFaultChannelEnabled = true;
+                _phaseCurrentChannelEnabled = true;
+                _mcuTemperatureChannelEnabled = true;
+                _busVoltageChannelEnabled = true;
+                OnPropertyChanged(nameof(PhaseCurrentValid));
+                OnPropertyChanged(nameof(BusVoltageValid));
+                OnPropertyChanged(nameof(PhaseCurrentText));
+                OnPropertyChanged(nameof(BusVoltageValue));
+
                 int result;
                 while (true)
                 {
@@ -813,6 +835,14 @@ namespace TestingSoftware.ViewModels
                     result = response == null ? -1 : service2c.ParseResponse(response);
                     if (result == 0)
                     {
+                        // 记一条“本次到底定义了哪些通道”：第二次测试没有曲线时，看这条日志就能判断
+                        // 是 2C 把某些源 DID 摘掉了（界面会给 N/A），还是报文正常但数据没解析出来。
+                        Log.Information(
+                            "实时监控：2C 定义成功（历史故障 {Hist}，Iq/Id {Phase}，MCU温度 {Mcu}，母线电压 {Volt}）",
+                            _historicalFaultChannelEnabled ? "已定义" : "已摘掉",
+                            _phaseCurrentChannelEnabled ? "已定义" : "已摘掉",
+                            _mcuTemperatureChannelEnabled ? "已定义" : "已摘掉",
+                            _busVoltageChannelEnabled ? "已定义" : "已摘掉");
                         break;
                     }
 
@@ -1200,13 +1230,18 @@ namespace TestingSoftware.ViewModels
             _historicalFaultCode = 0;
             _mcuTemperature = 0;
             _busVoltage = 0;
-            // 每次连接都重新尝试带上历史故障通道，避免一次失败后永久降级
-            _historicalFaultChannelEnabled = true;
-            // Iq/Id 同理：一次定义失败不代表以后都不支持，下次连接重试
-            _phaseCurrentChannelEnabled = true;
-            // MCU 温度 / 母线电压同样按“本次连接临时降级、下次连接重试”处理
-            _mcuTemperatureChannelEnabled = true;
-            _busVoltageChannelEnabled = true;
+            _phaseCurrent = 0;
+            _iqCurrent = 0;
+            _idCurrent = 0;
+
+            // 量程按“本次连接”重新起算：否则上一轮测试的大电流/高电压峰值会把新曲线压成一条贴底的直线
+            _busCurrentPeak = 0;
+            _motorSpeedPeak = 0;
+            _phaseCurrentPeak = 0;
+            _busVoltagePeak = 0;
+
+            // 注意：各通道的临时降级标记（历史故障 / Iq-Id / MCU 温度 / 母线电压）由 StartCoreAsync
+            // 在 2C 定义之前统一恢复，这里不要改，否则会和本次实际下发的定义顺序不一致。
 
             InvalidateData("连接重置");
 
@@ -1214,6 +1249,10 @@ namespace TestingSoftware.ViewModels
             {
                 OnPropertyChanged(nameof(FrameCountText));
                 OnPropertyChanged(nameof(FrameRateText));
+                OnPropertyChanged(nameof(BusCurrentMaximum));
+                OnPropertyChanged(nameof(MotorSpeedMaximum));
+                OnPropertyChanged(nameof(PhaseCurrentMaximum));
+                OnPropertyChanged(nameof(BusVoltageMaximum));
             }
 
             Dispatcher? dispatcher = Application.Current?.Dispatcher;
@@ -1273,10 +1312,20 @@ namespace TestingSoftware.ViewModels
                     PhaseCurrentHistory.Clear();
                 }
 
+                if (PhaseCurrentTimes.Count > 0)
+                {
+                    PhaseCurrentTimes.Clear();
+                }
+
                 // 母线电压曲线同理
                 if (BusVoltageHistory.Count > 0)
                 {
                     BusVoltageHistory.Clear();
+                }
+
+                if (BusVoltageTimes.Count > 0)
+                {
+                    BusVoltageTimes.Clear();
                 }
             }
 
@@ -1315,6 +1364,9 @@ namespace TestingSoftware.ViewModels
             OnPropertyChanged(nameof(BusVoltageValue));
             OnPropertyChanged(nameof(BusVoltageMaximum));
             OnPropertyChanged(nameof(PhaseCurrentValue));
+            // 曲线左上角/右上角的 FF 与真实值切换靠这两个有效位，漏通知就会出现“有曲线但一直显示 FF”
+            OnPropertyChanged(nameof(PhaseCurrentValid));
+            OnPropertyChanged(nameof(BusVoltageValid));
             OnPropertyChanged(nameof(DataValid));
             OnPropertyChanged(nameof(FrameRateText));
         }
@@ -1414,8 +1466,17 @@ namespace TestingSoftware.ViewModels
                 busVoltageRangeChanged = true;
             }
 
-            AppendBusVoltageSample(_busVoltage);
-            AppendPhaseCurrentSample(_phaseCurrent);
+            // 通道没在本次 2C 定义里（固件不认该源 DID）时不要入曲线：
+            // 否则会画出贴底的一条 0 值直线，看起来像“有数据但图形没了”。
+            if (_phaseCurrentChannelEnabled)
+            {
+                AppendPhaseCurrentSample(_phaseCurrent);
+            }
+
+            if (_busVoltageChannelEnabled)
+            {
+                AppendBusVoltageSample(_busVoltage);
+            }
 
             OnPropertyChanged(nameof(BusCurrentText));
             OnPropertyChanged(nameof(MotorSpeedText));
@@ -1432,6 +1493,8 @@ namespace TestingSoftware.ViewModels
             OnPropertyChanged(nameof(PhaseCurrentText));
             OnPropertyChanged(nameof(IqCurrentText));
             OnPropertyChanged(nameof(IdCurrentText));
+            OnPropertyChanged(nameof(PhaseCurrentValid));
+            OnPropertyChanged(nameof(BusVoltageValid));
             OnPropertyChanged(nameof(McuTemperatureValue));
             OnPropertyChanged(nameof(BusVoltageValue));
             OnPropertyChanged(nameof(BusVoltageMaximum));
@@ -1486,12 +1549,15 @@ namespace TestingSoftware.ViewModels
         /// </summary>
         private void AppendPhaseCurrentSample(double value)
         {
+            DateTime stamp = DateTime.Now;
             while (PhaseCurrentHistory.Count >= PhaseCurrentHistoryCapacity)
             {
                 PhaseCurrentHistory.RemoveAt(0);
+                if (PhaseCurrentTimes.Count > 0) PhaseCurrentTimes.RemoveAt(0);
             }
 
             PhaseCurrentHistory.Add(value);
+            PhaseCurrentTimes.Add(stamp);
         }
 
         /// <summary>
@@ -1499,12 +1565,15 @@ namespace TestingSoftware.ViewModels
         /// </summary>
         private void AppendBusVoltageSample(double value)
         {
+            DateTime stamp = DateTime.Now;
             while (BusVoltageHistory.Count >= PhaseCurrentHistoryCapacity)
             {
                 BusVoltageHistory.RemoveAt(0);
+                if (BusVoltageTimes.Count > 0) BusVoltageTimes.RemoveAt(0);
             }
 
             BusVoltageHistory.Add(value);
+            BusVoltageTimes.Add(stamp);
         }
 
         /// <summary>
