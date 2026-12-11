@@ -416,27 +416,49 @@ namespace TestingSoftware.ViewModels
 
                     switch (_model.Type)
                     {
+                        // 手输的文本同样要宽容：允许 "71.7"、"0x10" 这类写法，否则界面里改值会直接抛 FormatException。
+                        // KeepRawFraction 的信号保留小数（例如母线电压 "71.712"），其余按整数四舍五入。
                         case SignalModel.U8:
-                            Value = (byte)Math.Truncate(double.Parse(value, CultureInfo.InvariantCulture));
+                            if (TryParseNumber(value, out double u8))
+                            {
+                                if (_model.KeepRawFraction) Value = (float)u8;
+                                else Value = (byte)Math.Clamp((long)Math.Round(u8), byte.MinValue, byte.MaxValue);
+                            }
                             break;
 
                         case SignalModel.S16:
-                            Value = Int16.Parse(value);
+                            if (TryParseNumber(value, out double s16))
+                            {
+                                if (_model.KeepRawFraction) Value = (float)s16;
+                                else Value = (short)Math.Clamp((long)Math.Round(s16), short.MinValue, short.MaxValue);
+                            }
                             break;
 
                         case SignalModel.U16:
-                            Value = UInt16.Parse(value);
+                            if (TryParseNumber(value, out double u16))
+                            {
+                                if (_model.KeepRawFraction) Value = (float)u16;
+                                else Value = (ushort)Math.Clamp((long)Math.Round(u16), ushort.MinValue, ushort.MaxValue);
+                            }
                             break;
 
                         case SignalModel.S32:
-                            Value = Int32.Parse(value);
+                            if (TryParseNumber(value, out double s32))
+                            {
+                                if (_model.KeepRawFraction) Value = (float)s32;
+                                else Value = (int)Math.Clamp((long)Math.Round(s32), int.MinValue, int.MaxValue);
+                            }
                             break;
 
                         case SignalModel.U32:
-                            Value = UInt32.Parse(value);
+                            if (TryParseNumber(value, out double u32))
+                            {
+                                if (_model.KeepRawFraction) Value = (float)u32;
+                                else Value = (uint)Math.Clamp((long)Math.Round(u32), 0, uint.MaxValue);
+                            }
                             break;
                         case SignalModel.FLOAT:
-                            Value = float.Parse(value);
+                            if (TryParseNumber(value, out double f32Value)) Value = (float)f32Value;
                             break;
 
                         case SignalModel.BCD:
