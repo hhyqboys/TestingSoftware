@@ -29,6 +29,22 @@ namespace TestingSoftware
         {
             InitializeComponent();
             PreviewKeyDown += MainWindow_PreviewKeyDown;
+
+            // 左侧测试项列表：编号/状态固定宽度，“测试项”列随列表宽度自适应
+            JobList.SizeChanged += (_, _) => ResizeJobNameColumn();
+            Loaded += (_, _) => ResizeJobNameColumn();
+        }
+
+        /// <summary>
+        /// 让“测试项”列铺满列表剩余宽度（状态 50 + 编号 80，另留滚动条与内边距）。
+        /// </summary>
+        private void ResizeJobNameColumn()
+        {
+            if (JobList.View is not GridView view || view.Columns.Count < 3) return;
+
+            const double reserved = 50d + 80d + 28d;
+            double available = JobList.ActualWidth - reserved;
+            view.Columns[2].Width = available > 100d ? available : 100d;
         }
 
         /// <summary>

@@ -62,6 +62,22 @@ namespace TestingSoftware.Controls
             nameof(Track), typeof(Brush), typeof(GaugeControl),
             new FrameworkPropertyMetadata(new SolidColorBrush(Color.FromRgb(0xE4, 0xE9, 0xF0)), FrameworkPropertyMetadataOptions.AffectsRender));
 
+        public static readonly DependencyProperty SecondaryValueProperty = DependencyProperty.Register(
+            nameof(SecondaryValue), typeof(double), typeof(GaugeControl),
+            new FrameworkPropertyMetadata(double.NaN, FrameworkPropertyMetadataOptions.AffectsRender));
+
+        public static readonly DependencyProperty SecondaryAccentProperty = DependencyProperty.Register(
+            nameof(SecondaryAccent), typeof(Brush), typeof(GaugeControl),
+            new FrameworkPropertyMetadata(new SolidColorBrush(Color.FromRgb(0xE8, 0x59, 0x0C)), FrameworkPropertyMetadataOptions.AffectsRender));
+
+        public static readonly DependencyProperty SecondaryLabelProperty = DependencyProperty.Register(
+            nameof(SecondaryLabel), typeof(string), typeof(GaugeControl),
+            new FrameworkPropertyMetadata(string.Empty, FrameworkPropertyMetadataOptions.AffectsRender));
+
+        public static readonly DependencyProperty PrimaryLabelProperty = DependencyProperty.Register(
+            nameof(PrimaryLabel), typeof(string), typeof(GaugeControl),
+            new FrameworkPropertyMetadata(string.Empty, FrameworkPropertyMetadataOptions.AffectsRender));
+
         /// <summary>量程下限。</summary>
         public double Minimum
         {
@@ -125,6 +141,34 @@ namespace TestingSoftware.Controls
             set => SetValue(TrackProperty, value);
         }
 
+        /// <summary>第二路值（如 MCU 温度）；NaN 表示不显示第二根指针。</summary>
+        public double SecondaryValue
+        {
+            get => (double)GetValue(SecondaryValueProperty);
+            set => SetValue(SecondaryValueProperty, value);
+        }
+
+        /// <summary>第二路指针与数值的颜色。</summary>
+        public Brush SecondaryAccent
+        {
+            get => (Brush)GetValue(SecondaryAccentProperty);
+            set => SetValue(SecondaryAccentProperty, value);
+        }
+
+        /// <summary>第二路数值前的标签（如 “MCU”）。</summary>
+        public string SecondaryLabel
+        {
+            get => (string)GetValue(SecondaryLabelProperty);
+            set => SetValue(SecondaryLabelProperty, value);
+        }
+
+        /// <summary>主数值前的标签（如 “motor”）；为空则不显示。</summary>
+        public string PrimaryLabel
+        {
+            get => (string)GetValue(PrimaryLabelProperty);
+            set => SetValue(PrimaryLabelProperty, value);
+        }
+
         #endregion
 
         /// <summary>
@@ -139,8 +183,13 @@ namespace TestingSoftware.Controls
             double captionHeight = Caption.Length > 0 ? 20 : 0;
             double pad = 10;
 
-            // 240° 表盘的竖直投影为 1.5×半径，据此反算半径
-            double radius = Math.Min((width - pad * 2) / 2, (height - captionHeight - pad - 16) / 1.5);
+            // 240° 表盘的竖直投影为 1.5×半径，据此反算半径；双路读数要额外留出一行字高
+            bool hasSecondary = !double.IsNaN(SecondaryValue);
+            bool hasSecondaryRow = hasSecondary || SecondaryLabel.Length > 0;
+            double radius = Math.Min(
+                (width - pad * 2) / 2,
+                (height - captionHeight - pad - 14) / (hasSecondaryRow ? 2.1 : 1.95));
+
             if (radius <= 6) return;
 
             double cx = width / 2;
@@ -153,6 +202,14 @@ namespace TestingSoftware.Controls
                 ratio = (Value - Minimum) / range;
             }
             ratio = Math.Max(0d, Math.Min(1d, ratio));
+
+            // 第二路（如 MCU 温度）：NaN 时整根不画
+            double secondaryRatio = 0d;
+            if (hasSecondary && range > 0)
+            {
+                secondaryRatio = (SecondaryValue - Minimum) / range;
+                secondaryRatio = Math.Max(0d, Math.Min(1d, secondaryRatio));
+            }
 
             Brush valueBrush = HeatMode ? new SolidColorBrush(HeatColor(ratio)) : Accent;
 
@@ -173,31 +230,89 @@ namespace TestingSoftware.Controls
                 DrawArc(dc, cx, cy, radius, StartAngle, StartAngle + SweepAngle * ratio, valueBrush, ArcThickness);
             }
 
-            // 刻度与量程端点标签
-            DrawTicks(dc, cx, cy, radius, dpi, valueBrush);
+            // 第二路内圈细弧（与主弧同量程，颜色不同）
+            if (hasSecondary && secondaryRatio > 0.001)
+            {
+                DrawArc(dc, cx, cy, radius - ArcThickness, StartAngle, StartAngle + SweepAngle * secondaryRatio, SecondaryAccent, 4);
+            }
+
+            // 刻度与量程端点标签（双路数值时省略端点数值，避免与第二行读数挤在一起）
+            DrawTicks(dc, cx, cy, radius, dpi, valueBrush, !hasSecondary);
 
             // 指针
             DrawNeedle(dc, cx, cy, radius, StartAngle + SweepAngle * ratio, valueBrush);
 
+            // 第二根指针（细线 + 端点圆点，便于与主针区分）
+            if (hasSecondary)
+            {
+                DrawSecondaryNeedle(dc, cx, cy, radius, StartAngle + SweepAngle * secondaryRatio, SecondaryAccent);
+            }
+
             // 中心支点
             dc.DrawEllipse(Brushes.White, new Pen(new SolidColorBrush(Color.FromRgb(0xC8, 0xD2, 0xDF)), 1), new Point(cx, cy), 7, 7);
 
-            // 数值 + 单位
+            // 数值 + 单位：双路时同一行并排，数值前各带小号来源标签（motor / MCU），数值字号一致
             Brush textBrush = new SolidColorBrush(Color.FromRgb(0x1B, 0x25, 0x33));
-            var valueText = MakeText(Value.ToString(ValueFormat, CultureInfo.CurrentCulture), Math.Max(18, radius * 0.46), textBrush, dpi);
-            var unitText = Unit.Length > 0 ? MakeText(Unit, Math.Max(11, radius * 0.17), new SolidColorBrush(Color.FromRgb(0x6B, 0x77, 0x88)), dpi) : null;
+            Brush unitBrush = new SolidColorBrush(Color.FromRgb(0x6B, 0x77, 0x88));
+            double valueSize = hasSecondaryRow ? 18d : (radius > 50 ? 20d : Math.Max(12d, radius * 0.34));
+            double unitSize = radius > 50 ? 11d : Math.Max(9d, radius * 0.18);
+            string fmt = ValueFormat;
 
-            double valueY = cy + radius * 0.36;
-            if (unitText != null)
+            List<(FormattedText Text, double Gap)> row = new List<(FormattedText, double)>();
+
+            if (hasSecondary || SecondaryLabel.Length > 0)
             {
-                double totalWidth = valueText.Width + 4 + unitText.Width;
-                double left = cx - totalWidth / 2;
-                dc.DrawText(valueText, new Point(left, valueY - valueText.Height / 2));
-                dc.DrawText(unitText, new Point(left + valueText.Width + 4, valueY + valueText.Height / 2 - unitText.Height - 2));
+                // 双路：分两行，标签与数值同色、同字号（颜色分别对应两根指针）
+                double firstRowY = cy + radius * 0.36;
+
+                if (PrimaryLabel.Length > 0)
+                {
+                    row.Add((MakeText(PrimaryLabel, valueSize, valueBrush, dpi), 0d));
+                }
+
+                row.Add((MakeText(Value.ToString(fmt, CultureInfo.CurrentCulture), valueSize, valueBrush, dpi), 6d));
+                DrawRow(dc, cx, firstRowY, row);
+
+                List<(FormattedText Text, double Gap)> secRow = new List<(FormattedText, double)>();
+                if (SecondaryLabel.Length > 0)
+                {
+                    secRow.Add((MakeText(SecondaryLabel, valueSize, SecondaryAccent, dpi), 0d));
+                }
+
+                string secValue = hasSecondary
+                    ? SecondaryValue.ToString(fmt, CultureInfo.CurrentCulture)
+                    : "--";
+                secRow.Add((MakeText(secValue, valueSize, SecondaryAccent, dpi), 6d));
+                DrawRow(dc, cx, firstRowY + valueSize * 1.45, secRow);
+                return;
             }
-            else
+
+            row.Add((MakeText(Value.ToString(fmt, CultureInfo.CurrentCulture), valueSize, textBrush, dpi), 0d));
+
+            if (Unit.Length > 0)
             {
-                dc.DrawText(valueText, new Point(cx - valueText.Width / 2, valueY - valueText.Height / 2));
+                row.Add((MakeText(Unit, unitSize, unitBrush, dpi), 3d));
+            }
+
+            DrawRow(dc, cx, cy + radius * 0.34, row);
+        }
+
+        /// <summary>
+        /// 居中绘制一行「数值 + 单位」片段，按数值基线对齐。
+        /// </summary>
+        private static void DrawRow(DrawingContext dc, double cx, double centerY, List<(FormattedText Text, double Gap)> segments)
+        {
+            double totalWidth = 0d;
+            foreach ((FormattedText text, double gap) in segments) totalWidth += text.Width + gap;
+
+            double left = cx - totalWidth / 2;
+            double bottom = centerY + segments[0].Text.Height / 2;
+
+            foreach ((FormattedText text, double gap) in segments)
+            {
+                left += gap;
+                dc.DrawText(text, new Point(left, bottom - text.Height));
+                left += text.Width;
             }
         }
 
@@ -240,7 +355,7 @@ namespace TestingSoftware.Controls
         /// <summary>
         /// 绘制刻度线与量程端点数值。
         /// </summary>
-        private void DrawTicks(DrawingContext dc, double cx, double cy, double radius, double dpi, Brush valueBrush)
+        private void DrawTicks(DrawingContext dc, double cx, double cy, double radius, double dpi, Brush valueBrush, bool showLabels = true)
         {
             Pen tickPen = new Pen(new SolidColorBrush(Color.FromRgb(0x9F, 0xAC, 0xBD)), 1);
             tickPen.Freeze();
@@ -253,6 +368,8 @@ namespace TestingSoftware.Controls
                 Point outer = Polar(cx, cy, radius + ArcThickness / 2 + 1, deg);
                 dc.DrawLine(tickPen, inner, outer);
             }
+
+            if (!showLabels) return;
 
             // 量程两端标签
             Brush labelBrush = new SolidColorBrush(Color.FromRgb(0x8A, 0x96, 0xA6));
@@ -292,6 +409,26 @@ namespace TestingSoftware.Controls
             geometry.Freeze();
 
             dc.DrawGeometry(brush, null, geometry);
+        }
+
+        /// <summary>
+        /// 绘制第二根指针：细线 + 端点圆点，避免与主指针（粗箭头）混淆。
+        /// </summary>
+        private static void DrawSecondaryNeedle(DrawingContext dc, double cx, double cy, double radius, double deg, Brush brush)
+        {
+            double rad = deg * Math.PI / 180d;
+            double tipRadius = Math.Max(10d, radius - ArcThickness - 16);
+            Point tip = new Point(cx + tipRadius * Math.Cos(rad), cy + tipRadius * Math.Sin(rad));
+
+            Pen pen = new Pen(brush, 2.5)
+            {
+                StartLineCap = PenLineCap.Round,
+                EndLineCap = PenLineCap.Round
+            };
+            pen.Freeze();
+
+            dc.DrawLine(pen, new Point(cx, cy), tip);
+            dc.DrawEllipse(brush, null, tip, 3.2, 3.2);
         }
 
         /// <summary>

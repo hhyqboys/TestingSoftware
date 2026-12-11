@@ -131,6 +131,9 @@ namespace TestingSoftware.ViewModels
         /// <summary>母线电流历史峰值（只增不减，用于锁定仪表量程）。</summary>
         private double _busCurrentPeak;
 
+        /// <summary>母线电压历史峰值（只增不减，用于锁定曲线量程）。</summary>
+        private double _busVoltagePeak;
+
         /// <summary>转速历史峰值（只增不减，用于锁定仪表量程）。</summary>
         private double _motorSpeedPeak;
 
@@ -139,6 +142,9 @@ namespace TestingSoftware.ViewModels
 
         /// <summary>相电流曲线量程余量（A）：量程 = 峰值 + 5。</summary>
         private const double PhaseCurrentMargin = 5d;
+
+        /// <summary>母线电压曲线量程余量（V）：量程 = 峰值 + 10。</summary>
+        private const double BusVoltageMargin = 10d;
 
         /// <summary>转速量程余量（RPM）：量程 = 峰值 + 200。</summary>
         private const double MotorSpeedMargin = 200d;
@@ -241,6 +247,11 @@ namespace TestingSoftware.ViewModels
         /// 相电流曲线采样点（A，√(Iq²+Id²)），保留最近 <see cref="PhaseCurrentHistoryCapacity"/> 个点。
         /// </summary>
         public ObservableCollection<double> PhaseCurrentHistory { get; } = new ObservableCollection<double>();
+
+        /// <summary>
+        /// 母线电压曲线采样点（V，来自 0x0717），保留最近 <see cref="PhaseCurrentHistoryCapacity"/> 个点。
+        /// </summary>
+        public ObservableCollection<double> BusVoltageHistory { get; } = new ObservableCollection<double>();
 
         public RealtimeMonitorViewModel(UdsService uds, McuSecurityService securityService)
         {
@@ -413,18 +424,24 @@ namespace TestingSoftware.ViewModels
             : (_dataValid ? $"{_idCurrent:F2}" : StaleText);
 
         /// <summary>
-        /// MCU 温度显示值（℃）；通道未启用显示 N/A，数据无效（断连 / 超时）显示 FF。
+        /// 电机温度表内 MCU 温度指针的值（℃）；通道未启用或数据无效时返回 NaN，仪表据此隐藏第二根指针。
         /// </summary>
-        public string McuTemperatureText => !_mcuTemperatureChannelEnabled
-            ? "N/A"
-            : (_dataValid ? $"{_mcuTemperature:F1} ℃" : StaleText);
+        public double McuTemperatureValue => _mcuTemperatureChannelEnabled && _dataValid ? _mcuTemperature : double.NaN;
 
         /// <summary>
-        /// 母线电压显示值（V）；通道未启用显示 N/A，数据无效（断连 / 超时）显示 FF。
+        /// 母线电压曲线当前值（V）；数据无效时归零。
         /// </summary>
-        public string BusVoltageText => !_busVoltageChannelEnabled
-            ? "N/A"
-            : (_dataValid ? $"{_busVoltage:F1} V" : StaleText);
+        public double BusVoltageValue => _busVoltage;
+
+        /// <summary>
+        /// 母线电压曲线是否可显示真实数值（通道启用且数据有效）。
+        /// </summary>
+        public bool BusVoltageValid => _busVoltageChannelEnabled && _dataValid;
+
+        /// <summary>
+        /// 母线电压曲线量程上限（V）：历史峰值 + 10，只增不减，最低 30V。
+        /// </summary>
+        public double BusVoltageMaximum => Math.Max(30d, Math.Ceiling(_busVoltagePeak + BusVoltageMargin));
 
         /// <summary>
         /// 相电流曲线是否可显示真实数值（通道启用且数据有效）。
@@ -814,7 +831,7 @@ namespace TestingSoftware.ViewModels
                     {
                         _mcuTemperatureChannelEnabled = false;
                         Log.Warning("实时监控：2C 带上 MCU 温度(0x0704)定义失败(返回 {Result})，摘掉该通道后重试", result);
-                        OnPropertyChanged(nameof(McuTemperatureText));
+                        OnPropertyChanged(nameof(McuTemperatureValue));
                         continue;
                     }
 
@@ -822,7 +839,8 @@ namespace TestingSoftware.ViewModels
                     {
                         _busVoltageChannelEnabled = false;
                         Log.Warning("实时监控：2C 带上母线电压(0x0717)定义失败(返回 {Result})，摘掉该通道后重试", result);
-                        OnPropertyChanged(nameof(BusVoltageText));
+                        OnPropertyChanged(nameof(BusVoltageValue));
+            OnPropertyChanged(nameof(BusVoltageMaximum));
                         continue;
                     }
 
@@ -1254,6 +1272,12 @@ namespace TestingSoftware.ViewModels
                 {
                     PhaseCurrentHistory.Clear();
                 }
+
+                // 母线电压曲线同理
+                if (BusVoltageHistory.Count > 0)
+                {
+                    BusVoltageHistory.Clear();
+                }
             }
 
             Dispatcher? dispatcher = Application.Current?.Dispatcher;
@@ -1287,8 +1311,9 @@ namespace TestingSoftware.ViewModels
             OnPropertyChanged(nameof(PhaseCurrentText));
             OnPropertyChanged(nameof(IqCurrentText));
             OnPropertyChanged(nameof(IdCurrentText));
-            OnPropertyChanged(nameof(McuTemperatureText));
-            OnPropertyChanged(nameof(BusVoltageText));
+            OnPropertyChanged(nameof(McuTemperatureValue));
+            OnPropertyChanged(nameof(BusVoltageValue));
+            OnPropertyChanged(nameof(BusVoltageMaximum));
             OnPropertyChanged(nameof(PhaseCurrentValue));
             OnPropertyChanged(nameof(DataValid));
             OnPropertyChanged(nameof(FrameRateText));
@@ -1382,6 +1407,14 @@ namespace TestingSoftware.ViewModels
             _mcuTemperature = ToDouble(McuTemperatureSignal);
             _busVoltage = ToDouble(BusVoltageSignal);
 
+            bool busVoltageRangeChanged = false;
+            if (_busVoltage > _busVoltagePeak)
+            {
+                _busVoltagePeak = _busVoltage;
+                busVoltageRangeChanged = true;
+            }
+
+            AppendBusVoltageSample(_busVoltage);
             AppendPhaseCurrentSample(_phaseCurrent);
 
             OnPropertyChanged(nameof(BusCurrentText));
@@ -1399,8 +1432,9 @@ namespace TestingSoftware.ViewModels
             OnPropertyChanged(nameof(PhaseCurrentText));
             OnPropertyChanged(nameof(IqCurrentText));
             OnPropertyChanged(nameof(IdCurrentText));
-            OnPropertyChanged(nameof(McuTemperatureText));
-            OnPropertyChanged(nameof(BusVoltageText));
+            OnPropertyChanged(nameof(McuTemperatureValue));
+            OnPropertyChanged(nameof(BusVoltageValue));
+            OnPropertyChanged(nameof(BusVoltageMaximum));
             OnPropertyChanged(nameof(PhaseCurrentValue));
             OnPropertyChanged(nameof(DataValid));
             OnPropertyChanged(nameof(FrameRateText));
@@ -1409,6 +1443,7 @@ namespace TestingSoftware.ViewModels
             if (busRangeChanged) OnPropertyChanged(nameof(BusCurrentMaximum));
             if (speedRangeChanged) OnPropertyChanged(nameof(MotorSpeedMaximum));
             if (phaseRangeChanged) OnPropertyChanged(nameof(PhaseCurrentMaximum));
+            if (busVoltageRangeChanged) OnPropertyChanged(nameof(BusVoltageMaximum));
             if (faultChanged) RefreshFaultItems();
             if (historicalFaultChanged) RefreshHistoricalFaultItems();
 
@@ -1457,6 +1492,19 @@ namespace TestingSoftware.ViewModels
             }
 
             PhaseCurrentHistory.Add(value);
+        }
+
+        /// <summary>
+        /// 把一帧母线电压压入曲线缓冲，超出容量时丢最早的采样点。
+        /// </summary>
+        private void AppendBusVoltageSample(double value)
+        {
+            while (BusVoltageHistory.Count >= PhaseCurrentHistoryCapacity)
+            {
+                BusVoltageHistory.RemoveAt(0);
+            }
+
+            BusVoltageHistory.Add(value);
         }
 
         /// <summary>

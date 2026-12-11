@@ -239,12 +239,16 @@
         <!--  主体：左侧测试项列表 + 右侧实时仪表  -->
         <Grid Grid.Row="5" Margin="10,8">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="5*" MinWidth="360" />
                 <ColumnDefinition Width="2" />
-                <ColumnDefinition Width="430" />
+                <ColumnDefinition Width="6*" MinWidth="430" />
             </Grid.ColumnDefinitions>
 
-            <ListView Grid.Column="0" ItemsSource="{Binding VisibleJobs}" SelectionMode="Single">
+            <ListView
+                x:Name="JobList"
+                Grid.Column="0"
+                ItemsSource="{Binding VisibleJobs}"
+                SelectionMode="Single">
                 <ListView.ItemContainerStyle>
                     <Style TargetType="ListViewItem">
                         <Setter Property="IsSelected" Value="False" />
@@ -264,25 +268,11 @@
                 </ListView.ItemContainerStyle>
                 <ListView.View>
                     <GridView>
-                        <GridViewColumn Width="80" Header="编号">
-                            <GridViewColumn.CellTemplate>
-                                <DataTemplate>
-                                    <TextBlock VerticalAlignment="Center" FontSize="18" Text="{Binding SerialNumber}" />
-                                </DataTemplate>
-                            </GridViewColumn.CellTemplate>
-                        </GridViewColumn>
-                        <GridViewColumn Width="620" Header="测试项">
-                            <GridViewColumn.CellTemplate>
-                                <DataTemplate>
-                                    <TextBlock VerticalAlignment="Center" FontSize="18" Text="{Binding JobName}" TextTrimming="CharacterEllipsis" />
-                                </DataTemplate>
-                            </GridViewColumn.CellTemplate>
-                        </GridViewColumn>
                         <GridViewColumn Width="50" Header="状态">
                             <GridViewColumn.CellTemplate>
                                 <DataTemplate>
                                     <Grid>
-                                        <Grid HorizontalAlignment="Right">
+                                        <Grid HorizontalAlignment="Left">
                                             <Ellipse Width="22" Height="22">
                                                 <Ellipse.Style>
                                                     <Style TargetType="Ellipse">
@@ -303,6 +293,20 @@
                                             </Ellipse>
                                         </Grid>
                                     </Grid>
+                                </DataTemplate>
+                            </GridViewColumn.CellTemplate>
+                        </GridViewColumn>
+                        <GridViewColumn Width="80" Header="编号">
+                            <GridViewColumn.CellTemplate>
+                                <DataTemplate>
+                                    <TextBlock VerticalAlignment="Center" FontSize="18" Text="{Binding SerialNumber}" />
+                                </DataTemplate>
+                            </GridViewColumn.CellTemplate>
+                        </GridViewColumn>
+                        <GridViewColumn Width="420" Header="测试项">
+                            <GridViewColumn.CellTemplate>
+                                <DataTemplate>
+                                    <TextBlock VerticalAlignment="Center" FontSize="18" Text="{Binding JobName}" TextTrimming="CharacterEllipsis" />
                                 </DataTemplate>
                             </GridViewColumn.CellTemplate>
                         </GridViewColumn>
@@ -515,94 +519,96 @@
                         </StackPanel>
                     </Border>
 
-                    <!--  相电流趋势（√(Iq²+Id²)），放在母线电流仪表上方  -->
-                    <StackPanel DockPanel.Dock="Top" Margin="0,0,0,6">
-                        <ctrl:TrendChart
-                            Height="108"
-                            Accent="#E8590C"
-                            Caption="相电流"
-                            IsValid="{Binding Monitor.PhaseCurrentValid}"
-                            Maximum="{Binding Monitor.PhaseCurrentMaximum}"
-                            Minimum="0"
-                            Unit="A"
-                            Value="{Binding Monitor.PhaseCurrentValue}"
-                            ValueFormat="F2"
-                            Values="{Binding Monitor.PhaseCurrentHistory}" />
-                        <TextBlock Margin="0,2,0,0" FontSize="11" Foreground="#7A8797">
-                            <Run Text="Iq " /><Run Text="{Binding Monitor.IqCurrentText, Mode=OneWay}" /><Run Text=" A    Id " /><Run Text="{Binding Monitor.IdCurrentText, Mode=OneWay}" /><Run Text=" A" />
-                        </TextBlock>
-                    </StackPanel>
-
-                    <!--  MCU 温度（0x0704）/ 母线电压（0x0717）：后加通道，固件不认时显示 N/A  -->
-                    <Border
-                        DockPanel.Dock="Top"
-                        Margin="0,0,0,6"
-                        Padding="10,6"
-                        Background="#FBFCFE"
-                        BorderBrush="#E3E8EF"
-                        BorderThickness="1"
-                        CornerRadius="6">
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="*" />
-                            </Grid.ColumnDefinitions>
-                            <StackPanel Grid.Column="0">
-                                <TextBlock FontSize="11" Foreground="#7A8797" Text="MCU 温度" />
-                                <TextBlock
-                                    FontSize="17"
-                                    FontWeight="Bold"
-                                    Foreground="#1B2533"
-                                    Text="{Binding Monitor.McuTemperatureText}" />
-                            </StackPanel>
-                            <StackPanel Grid.Column="1">
-                                <TextBlock FontSize="11" Foreground="#7A8797" Text="母线电压" />
-                                <TextBlock
-                                    FontSize="17"
-                                    FontWeight="Bold"
-                                    Foreground="#1B2533"
-                                    Text="{Binding Monitor.BusVoltageText}" />
-                            </StackPanel>
-                        </Grid>
-                    </Border>
-
-                    <!--  三个仪表：占满剩余高度，按控件尺寸自适应绘制  -->
+                    <!--  左列：相电流 / 母线电压趋势；右列：三个仪表（电机温度表内叠加 MCU 温度）  -->
                     <Grid>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="*" MinHeight="100" />
-                            <RowDefinition Height="*" MinHeight="100" />
-                            <RowDefinition Height="*" MinHeight="100" />
-                        </Grid.RowDefinitions>
-                        <ctrl:GaugeControl
-                            Grid.Row="0"
-                            Margin="0,0,0,4"
-                            Accent="#2F6FD0"
-                            Caption="母线电流"
-                            Maximum="{Binding Monitor.BusCurrentMaximum}"
-                            Minimum="0"
-                            Unit="A"
-                            Value="{Binding Monitor.BusCurrentValue}"
-                            ValueFormat="F1" />
-                        <ctrl:GaugeControl
-                            Grid.Row="1"
-                            Margin="0,4"
-                            Accent="#178FA0"
-                            Caption="转速"
-                            Maximum="{Binding Monitor.MotorSpeedMaximum}"
-                            Minimum="0"
-                            Unit="RPM"
-                            Value="{Binding Monitor.MotorSpeedValue}"
-                            ValueFormat="F0" />
-                        <ctrl:GaugeControl
-                            Grid.Row="2"
-                            Margin="0,4,0,0"
-                            Caption="电机温度"
-                            HeatMode="True"
-                            Maximum="{Binding Monitor.MotorTemperatureMaximum}"
-                            Minimum="0"
-                            Unit="℃"
-                            Value="{Binding Monitor.MotorTemperatureValue}"
-                            ValueFormat="F1" />
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="6*" />
+                            <ColumnDefinition Width="6" />
+                            <ColumnDefinition Width="5*" />
+                        </Grid.ColumnDefinitions>
+
+                        <Grid Grid.Column="0">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*" MinHeight="60" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" MinHeight="60" />
+                            </Grid.RowDefinitions>
+
+                            <!--  相电流趋势（√(Iq²+Id²)）  -->
+                            <ctrl:TrendChart
+                                Grid.Row="0"
+                                Accent="#E8590C"
+                                Caption="相电流"
+                                IsValid="{Binding Monitor.PhaseCurrentValid}"
+                                Maximum="{Binding Monitor.PhaseCurrentMaximum}"
+                                Minimum="0"
+                                Unit="A"
+                                Value="{Binding Monitor.PhaseCurrentValue}"
+                                ValueFormat="F2"
+                                Values="{Binding Monitor.PhaseCurrentHistory}" />
+                            <TextBlock
+                                Grid.Row="1"
+                                Margin="0,2,0,6"
+                                FontSize="11"
+                                Foreground="#7A8797">
+                                <Run Text="Iq " /><Run Text="{Binding Monitor.IqCurrentText, Mode=OneWay}" /><Run Text=" A    Id " /><Run Text="{Binding Monitor.IdCurrentText, Mode=OneWay}" /><Run Text=" A" />
+                            </TextBlock>
+
+                            <!--  母线电压趋势（0x0717）  -->
+                            <ctrl:TrendChart
+                                Grid.Row="2"
+                                Accent="#2F6FD0"
+                                Caption="母线电压"
+                                IsValid="{Binding Monitor.BusVoltageValid}"
+                                Maximum="{Binding Monitor.BusVoltageMaximum}"
+                                Minimum="0"
+                                Unit="V"
+                                Value="{Binding Monitor.BusVoltageValue}"
+                                ValueFormat="F1"
+                                Values="{Binding Monitor.BusVoltageHistory}" />
+                        </Grid>
+
+                        <Grid Grid.Column="2">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="*" MinHeight="70" />
+                                <RowDefinition Height="*" MinHeight="70" />
+                                <RowDefinition Height="1.12*" MinHeight="80" />
+                            </Grid.RowDefinitions>
+                            <ctrl:GaugeControl
+                                Grid.Row="0"
+                                Margin="0,0,0,2"
+                                Accent="#2F6FD0"
+                                Caption="母线电流"
+                                Maximum="{Binding Monitor.BusCurrentMaximum}"
+                                Minimum="0"
+                                Unit="A"
+                                Value="{Binding Monitor.BusCurrentValue}"
+                                ValueFormat="F1" />
+                            <ctrl:GaugeControl
+                                Grid.Row="1"
+                                Margin="0,2"
+                                Accent="#178FA0"
+                                Caption="转速"
+                                Maximum="{Binding Monitor.MotorSpeedMaximum}"
+                                Minimum="0"
+                                Unit="RPM"
+                                Value="{Binding Monitor.MotorSpeedValue}"
+                                ValueFormat="F0" />
+                            <!--  温度表：主针=电机温度（绿黄红渐变），副针=MCU 温度（橙色细针）  -->
+                            <ctrl:GaugeControl
+                                Grid.Row="2"
+                                Margin="0,2,0,0"
+                                Caption="温度 (℃)"
+                                HeatMode="True"
+                                Maximum="{Binding Monitor.MotorTemperatureMaximum}"
+                                Minimum="0"
+                                PrimaryLabel="motor"
+                                SecondaryAccent="#E8590C"
+                                SecondaryLabel="MCU"
+                                SecondaryValue="{Binding Monitor.McuTemperatureValue}"
+                                Value="{Binding Monitor.MotorTemperatureValue}"
+                                ValueFormat="F1" />
+                        </Grid>
                     </Grid>
                 </DockPanel>
             </Border>
