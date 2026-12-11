@@ -58,6 +58,28 @@ namespace TestingSoftware.ViewModels
         /// <summary>母线电压所用源 DID：0x0717，U16，按 V[Bus] 仿射换算成伏。</summary>
         public const UInt16 DID_BUS_VOLTAGE = 0x717;
 
+        /// <summary>电机状态所用源 DID：0x0701，U8，按枚举表翻译成文字（ICL_WAIT / IDLE / RUN …）。</summary>
+        public const UInt16 DID_MOTOR_STATE = 0x701;
+
+        /// <summary>
+        /// 电机状态枚举（与工程 XML 里 MOTOR_STATE 的 Table 一致）。
+        /// </summary>
+        private static readonly Dictionary<int, string> MotorStateNames = new Dictionary<int, string>
+        {
+            [0] = "ICL_WAIT",
+            [1] = "IDLE",
+            [2] = "ALIGNMENT",
+            [3] = "CHARGING",
+            [4] = "CALIBRATION",
+            [5] = "START",
+            [6] = "SWITCH_OVER",
+            [7] = "RUN",
+            [8] = "STOP",
+            [9] = "FAULT_NOW",
+            [10] = "FAULT_OVER",
+            [11] = "WAIT_STOP"
+        };
+
         /// <summary>相电流曲线保留的采样点数（100ms 一帧 ≈ 30 秒窗口）。</summary>
         private const int PhaseCurrentHistoryCapacity = 300;
 
@@ -127,6 +149,12 @@ namespace TestingSoftware.ViewModels
 
         /// <summary>母线电压（0x0717）通道是否参与 2C 定义；固件不认 0x0717 时置 false，下次连接重试。</summary>
         private bool _busVoltageChannelEnabled = true;
+
+        /// <summary>电机状态（0x0701）通道是否参与 2C 定义；固件不认 0x0701 时置 false，下次连接重试。</summary>
+        private bool _motorStateChannelEnabled = true;
+
+        /// <summary>电机状态原始枚举值（0x0701，U8）。</summary>
+        private int _motorState;
 
         /// <summary>母线电流历史峰值（只增不减，用于锁定仪表量程）。</summary>
         private double _busCurrentPeak;
@@ -219,6 +247,11 @@ namespace TestingSoftware.ViewModels
         public SignalViewModel BusVoltageSignal { get; }
 
         /// <summary>
+        /// 电机状态监控通道（0x0701，U8）：界面上翻成文字显示，不画曲线。
+        /// </summary>
+        public SignalViewModel MotorStateSignal { get; }
+
+        /// <summary>
         /// 参与动态 DID 定义的全部通道，顺序即上报解析顺序。
         /// </summary>
         public List<SignalViewModel> Signals { get; } = new List<SignalViewModel>();
@@ -279,6 +312,8 @@ namespace TestingSoftware.ViewModels
             McuTemperatureSignal = CreateSignal(DID_MCU_TEMPERATURE, "MCU温度", "Celsius", SignalModel.S16);
             // 母线电压 LSB ≈ 2mV，取整会丢掉近 1V，这里保留小数
             BusVoltageSignal = CreateSignal(DID_BUS_VOLTAGE, "母线电压", "V[Bus]", SignalModel.U16, keepFraction: true);
+            // 电机状态：U8 枚举（0x0701），界面按 MotorStateNames 翻成文字，不画曲线
+            MotorStateSignal = CreateSignal(DID_MOTOR_STATE, "电机状态", "N/A", SignalModel.U8);
 
             Signals.Add(BusCurrentSignal);
             Signals.Add(MotorSpeedSignal);
@@ -290,6 +325,7 @@ namespace TestingSoftware.ViewModels
             Signals.Add(IdCurrentSignal);
             Signals.Add(McuTemperatureSignal);
             Signals.Add(BusVoltageSignal);
+            Signals.Add(MotorStateSignal);
 
             // 使用出厂默认标定参数（工程加载后会用工程里的 RShunt/Aop 覆盖）。
             Configure(null);
@@ -454,6 +490,34 @@ namespace TestingSoftware.ViewModels
         public double BusVoltageMaximum => Math.Max(30d, Math.Ceiling(_busVoltagePeak + BusVoltageMargin));
 
         /// <summary>
+        /// 电机状态显示文本：通道未启用显示 N/A，数据无效显示 FF，
+        /// 否则按 0x0701 的枚举表翻译（ICL_WAIT / IDLE / RUN …），未知值带上原始码。
+        /// </summary>
+        public string MotorStateText
+        {
+            get
+            {
+                if (!_motorStateChannelEnabled) return "N/A";
+                if (!_dataValid) return StaleText;
+
+                return MotorStateNames.TryGetValue(_motorState, out string? name)
+                    ? name
+                    : $"未知({_motorState})";
+            }
+        }
+
+        /// <summary>电机状态是否有效（通道启用且数据有效），用于界面着色。</summary>
+        public bool MotorStateValid => _motorStateChannelEnabled && _dataValid;
+
+        /// <summary>电机状态原始枚举值（0x0701），未收到数据时为 0。</summary>
+        public int MotorStateValue => _motorState;
+
+        /// <summary>
+        /// 电机状态是否属于故障态（FAULT_NOW / FAULT_OVER），界面用红色提示。
+        /// </summary>
+        public bool MotorStateIsFault => _motorStateChannelEnabled && _dataValid && (_motorState == 9 || _motorState == 10);
+
+        /// <summary>
         /// 相电流曲线是否可显示真实数值（通道启用且数据有效）。
         /// </summary>
         public bool PhaseCurrentValid => _phaseCurrentChannelEnabled && _dataValid;
@@ -602,7 +666,10 @@ namespace TestingSoftware.ViewModels
                     ToDouble(IdCurrentSignal),
                     _phaseCurrentFromFrame(),
                     ToDouble(McuTemperatureSignal),
-                    ToDouble(BusVoltageSignal));
+                    ToDouble(BusVoltageSignal),
+                    MotorStateNames.TryGetValue((int)Math.Round(ToDouble(MotorStateSignal), MidpointRounding.AwayFromZero), out string? stateName)
+                        ? stateName
+                        : string.Empty);
             }
             catch (Exception ex)
             {
@@ -785,10 +852,14 @@ namespace TestingSoftware.ViewModels
                 _phaseCurrentChannelEnabled = true;
                 _mcuTemperatureChannelEnabled = true;
                 _busVoltageChannelEnabled = true;
+                _motorStateChannelEnabled = true;
                 OnPropertyChanged(nameof(PhaseCurrentValid));
                 OnPropertyChanged(nameof(BusVoltageValid));
                 OnPropertyChanged(nameof(PhaseCurrentText));
                 OnPropertyChanged(nameof(BusVoltageValue));
+                OnPropertyChanged(nameof(MotorStateText));
+                OnPropertyChanged(nameof(MotorStateValid));
+                OnPropertyChanged(nameof(MotorStateIsFault));
 
                 int result;
                 while (true)
@@ -821,6 +892,11 @@ namespace TestingSoftware.ViewModels
                             continue;
                         }
 
+                        if (signal == MotorStateSignal && !_motorStateChannelEnabled)
+                        {
+                            continue;
+                        }
+
                         _dynamicDid.AddSignal(signal);
                     }
 
@@ -838,11 +914,12 @@ namespace TestingSoftware.ViewModels
                         // 记一条“本次到底定义了哪些通道”：第二次测试没有曲线时，看这条日志就能判断
                         // 是 2C 把某些源 DID 摘掉了（界面会给 N/A），还是报文正常但数据没解析出来。
                         Log.Information(
-                            "实时监控：2C 定义成功（历史故障 {Hist}，Iq/Id {Phase}，MCU温度 {Mcu}，母线电压 {Volt}）",
+                            "实时监控：2C 定义成功（历史故障 {Hist}，Iq/Id {Phase}，MCU温度 {Mcu}，母线电压 {Volt}，电机状态 {State}）",
                             _historicalFaultChannelEnabled ? "已定义" : "已摘掉",
                             _phaseCurrentChannelEnabled ? "已定义" : "已摘掉",
                             _mcuTemperatureChannelEnabled ? "已定义" : "已摘掉",
-                            _busVoltageChannelEnabled ? "已定义" : "已摘掉");
+                            _busVoltageChannelEnabled ? "已定义" : "已摘掉",
+                            _motorStateChannelEnabled ? "已定义" : "已摘掉");
                         break;
                     }
 
@@ -870,7 +947,17 @@ namespace TestingSoftware.ViewModels
                         _busVoltageChannelEnabled = false;
                         Log.Warning("实时监控：2C 带上母线电压(0x0717)定义失败(返回 {Result})，摘掉该通道后重试", result);
                         OnPropertyChanged(nameof(BusVoltageValue));
-            OnPropertyChanged(nameof(BusVoltageMaximum));
+                        OnPropertyChanged(nameof(BusVoltageValid));
+                        continue;
+                    }
+
+                    if (_motorStateChannelEnabled)
+                    {
+                        _motorStateChannelEnabled = false;
+                        Log.Warning("实时监控：2C 带上电机状态(0x0701)定义失败(返回 {Result})，摘掉该通道后重试", result);
+                        OnPropertyChanged(nameof(MotorStateText));
+                        OnPropertyChanged(nameof(MotorStateValid));
+                        OnPropertyChanged(nameof(MotorStateIsFault));
                         continue;
                     }
 
@@ -907,6 +994,11 @@ namespace TestingSoftware.ViewModels
                 if (!_busVoltageChannelEnabled)
                 {
                     Log.Warning("实时监控：母线电压(0x0717)通道未启用，界面显示 N/A");
+                }
+
+                if (!_motorStateChannelEnabled)
+                {
+                    Log.Warning("实时监控：电机状态(0x0701)通道未启用，界面显示 N/A");
                 }
 
                 // 2) 先把 Uds 的周期帧过滤标识设为动态 DID 低字节，
@@ -1233,6 +1325,7 @@ namespace TestingSoftware.ViewModels
             _phaseCurrent = 0;
             _iqCurrent = 0;
             _idCurrent = 0;
+            _motorState = 0;
 
             // 量程按“本次连接”重新起算：否则上一轮测试的大电流/高电压峰值会把新曲线压成一条贴底的直线
             _busCurrentPeak = 0;
@@ -1367,6 +1460,9 @@ namespace TestingSoftware.ViewModels
             // 曲线左上角/右上角的 FF 与真实值切换靠这两个有效位，漏通知就会出现“有曲线但一直显示 FF”
             OnPropertyChanged(nameof(PhaseCurrentValid));
             OnPropertyChanged(nameof(BusVoltageValid));
+            OnPropertyChanged(nameof(MotorStateText));
+            OnPropertyChanged(nameof(MotorStateValid));
+            OnPropertyChanged(nameof(MotorStateIsFault));
             OnPropertyChanged(nameof(DataValid));
             OnPropertyChanged(nameof(FrameRateText));
         }
@@ -1466,6 +1562,9 @@ namespace TestingSoftware.ViewModels
                 busVoltageRangeChanged = true;
             }
 
+            // 电机状态（0x0701，U8）：只做文字显示，不进曲线
+            _motorState = (int)Math.Round(ToDouble(MotorStateSignal), MidpointRounding.AwayFromZero);
+
             // 通道没在本次 2C 定义里（固件不认该源 DID）时不要入曲线：
             // 否则会画出贴底的一条 0 值直线，看起来像“有数据但图形没了”。
             if (_phaseCurrentChannelEnabled)
@@ -1502,6 +1601,10 @@ namespace TestingSoftware.ViewModels
             OnPropertyChanged(nameof(DataValid));
             OnPropertyChanged(nameof(FrameRateText));
             OnPropertyChanged(nameof(FrameCountText));
+            OnPropertyChanged(nameof(MotorStateText));
+            OnPropertyChanged(nameof(MotorStateValue));
+            OnPropertyChanged(nameof(MotorStateValid));
+            OnPropertyChanged(nameof(MotorStateIsFault));
 
             if (busRangeChanged) OnPropertyChanged(nameof(BusCurrentMaximum));
             if (speedRangeChanged) OnPropertyChanged(nameof(MotorSpeedMaximum));

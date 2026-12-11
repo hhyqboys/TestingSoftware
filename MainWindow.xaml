@@ -387,6 +387,35 @@
                         </StackPanel>
                     </Border>
 
+                    <!--  电机状态（0x0701，U8 枚举按文字显示：ICL_WAIT / IDLE / RUN …）  -->
+                    <Border
+                        DockPanel.Dock="Top"
+                        Margin="0,0,0,6"
+                        Padding="10"
+                        Background="#FBFCFE"
+                        BorderBrush="#E3E8EF"
+                        BorderThickness="1"
+                        CornerRadius="6">
+                        <Grid>
+                            <TextBlock FontSize="14" FontWeight="Bold" Foreground="#1B2533" Text="电机状态" />
+                            <TextBlock HorizontalAlignment="Right" FontSize="16" FontWeight="Bold" Text="{Binding Monitor.MotorStateText}">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground" Value="#7A8797" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding Monitor.MotorStateValid}" Value="True">
+                                                <Setter Property="Foreground" Value="#1B2533" />
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding Monitor.MotorStateIsFault}" Value="True">
+                                                <Setter Property="Foreground" Value="#e53935" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </Grid>
+                    </Border>
+
                     <!--  故障码（可能同时多项，逐条列出）  -->
                     <Border
                         DockPanel.Dock="Bottom"
