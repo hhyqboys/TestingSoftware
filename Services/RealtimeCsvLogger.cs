@@ -23,7 +23,7 @@ namespace TestingSoftware.Services
     {
         /// <summary>表头：事件列为“开始测试/测试成功/测试失败”，数据行只填测量值。</summary>
         private const string Header =
-            "时间,时间戳(ms),蓝牙地址,SN,事件,详情,帧号,母线电流(A),转速(RPM),电机温度(℃),故障码,历史故障码,Iq(A),Id(A),相电流(A)";
+            "时间,时间戳(ms),蓝牙地址,SN,事件,详情,帧号,母线电流(A),转速(RPM),电机温度(℃),故障码,历史故障码,Iq(A),Id(A),相电流(A),MCU温度(℃),母线电压(V)";
 
         /// <summary>刷盘周期（毫秒）：兼顾数据落盘及时性与磁盘压力。</summary>
         private const int FlushIntervalMs = 500;
@@ -112,7 +112,9 @@ namespace TestingSoftware.Services
             uint historicalFaultCode,
             double iqCurrent,
             double idCurrent,
-            double phaseCurrent)
+            double phaseCurrent,
+            double mcuTemperature,
+            double busVoltage)
         {
             if (_disposed) return;
 
@@ -135,7 +137,9 @@ namespace TestingSoftware.Services
                     .Append($"0x{historicalFaultCode:X4}").Append(',')
                     .Append(Format(iqCurrent, "F2")).Append(',')
                     .Append(Format(idCurrent, "F2")).Append(',')
-                    .Append(Format(phaseCurrent, "F2"));
+                    .Append(Format(phaseCurrent, "F2")).Append(',')
+                    .Append(Format(mcuTemperature, "F1")).Append(',')
+                    .Append(Format(busVoltage, "F1"));
 
                 _queue.Enqueue(new CsvEntry(context, line.ToString()));
             }

@@ -533,6 +533,39 @@
                         </TextBlock>
                     </StackPanel>
 
+                    <!--  MCU 温度（0x0704）/ 母线电压（0x0717）：后加通道，固件不认时显示 N/A  -->
+                    <Border
+                        DockPanel.Dock="Top"
+                        Margin="0,0,0,6"
+                        Padding="10,6"
+                        Background="#FBFCFE"
+                        BorderBrush="#E3E8EF"
+                        BorderThickness="1"
+                        CornerRadius="6">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0">
+                                <TextBlock FontSize="11" Foreground="#7A8797" Text="MCU 温度" />
+                                <TextBlock
+                                    FontSize="17"
+                                    FontWeight="Bold"
+                                    Foreground="#1B2533"
+                                    Text="{Binding Monitor.McuTemperatureText}" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1">
+                                <TextBlock FontSize="11" Foreground="#7A8797" Text="母线电压" />
+                                <TextBlock
+                                    FontSize="17"
+                                    FontWeight="Bold"
+                                    Foreground="#1B2533"
+                                    Text="{Binding Monitor.BusVoltageText}" />
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+
                     <!--  三个仪表：占满剩余高度，按控件尺寸自适应绘制  -->
                     <Grid>
                         <Grid.RowDefinitions>

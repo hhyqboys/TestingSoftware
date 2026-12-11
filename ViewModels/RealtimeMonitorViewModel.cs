@@ -40,7 +40,8 @@ namespace TestingSoftware.ViewModels
         /// 监控通道使用的源 DID 及其数据类型。
         /// 母线电流 0x909(S16/A)、转速 0x903(S16/RPM)、电机温度 0x901(S16/Celsius)、
         /// 当前故障码 0x722(U16 位掩码)、历史故障码 0x703(U16 位掩码)、
-        /// 电流 0x713(S16/A，Offset1=Iq，Offset3=Id)。
+        /// 电流 0x713(S16/A，Offset1=Iq，Offset3=Id)、
+        /// MCU 温度 0x704(S16/Celsius)、母线电压 0x717(U16/V[Bus])。
         /// </summary>
         public const UInt16 DID_BUS_CURRENT = 0x909;
         public const UInt16 DID_MOTOR_SPEED = 0x903;
@@ -50,6 +51,12 @@ namespace TestingSoftware.ViewModels
 
         /// <summary>相电流（Iq/Id 合成）所用源 DID：0x0713，Offset1=Iq，Offset3=Id。</summary>
         public const UInt16 DID_PHASE_CURRENT = 0x713;
+
+        /// <summary>MCU 温度所用源 DID：0x0704，S16，单位 ℃（K=1）。</summary>
+        public const UInt16 DID_MCU_TEMPERATURE = 0x704;
+
+        /// <summary>母线电压所用源 DID：0x0717，U16，按 V[Bus] 仿射换算成伏。</summary>
+        public const UInt16 DID_BUS_VOLTAGE = 0x717;
 
         /// <summary>相电流曲线保留的采样点数（100ms 一帧 ≈ 30 秒窗口）。</summary>
         private const int PhaseCurrentHistoryCapacity = 300;
@@ -104,6 +111,8 @@ namespace TestingSoftware.ViewModels
         private double _idCurrent;
         private double _phaseCurrent;
         private double _phaseCurrentPeak;
+        private double _mcuTemperature;
+        private double _busVoltage;
         private uint _faultCode;
         private uint _historicalFaultCode;
 
@@ -112,6 +121,12 @@ namespace TestingSoftware.ViewModels
 
         /// <summary>Iq/Id（0x0713）通道是否参与 2C 定义；固件不认 0x0713 时置 false，下次连接重试。</summary>
         private bool _phaseCurrentChannelEnabled = true;
+
+        /// <summary>MCU 温度（0x0704）通道是否参与 2C 定义；固件不认 0x0704 时置 false，下次连接重试。</summary>
+        private bool _mcuTemperatureChannelEnabled = true;
+
+        /// <summary>母线电压（0x0717）通道是否参与 2C 定义；固件不认 0x0717 时置 false，下次连接重试。</summary>
+        private bool _busVoltageChannelEnabled = true;
 
         /// <summary>母线电流历史峰值（只增不减，用于锁定仪表量程）。</summary>
         private double _busCurrentPeak;
@@ -188,6 +203,16 @@ namespace TestingSoftware.ViewModels
         public SignalViewModel IdCurrentSignal { get; }
 
         /// <summary>
+        /// MCU 温度监控通道（0x0704）。
+        /// </summary>
+        public SignalViewModel McuTemperatureSignal { get; }
+
+        /// <summary>
+        /// 母线电压监控通道（0x0717）。
+        /// </summary>
+        public SignalViewModel BusVoltageSignal { get; }
+
+        /// <summary>
         /// 参与动态 DID 定义的全部通道，顺序即上报解析顺序。
         /// </summary>
         public List<SignalViewModel> Signals { get; } = new List<SignalViewModel>();
@@ -230,6 +255,9 @@ namespace TestingSoftware.ViewModels
             // 同一 DID 内两路信号：Iq 在 Offset 1、Id 在 Offset 3，Length 各 2 字节（S16）
             IqCurrentSignal = CreateSignal(DID_PHASE_CURRENT, "Iq 电流", "A", SignalModel.S16, offset: 1);
             IdCurrentSignal = CreateSignal(DID_PHASE_CURRENT, "Id 电流", "A", SignalModel.S16, offset: 3);
+            McuTemperatureSignal = CreateSignal(DID_MCU_TEMPERATURE, "MCU温度", "Celsius", SignalModel.S16);
+            // 母线电压 LSB ≈ 2mV，取整会丢掉近 1V，这里保留小数
+            BusVoltageSignal = CreateSignal(DID_BUS_VOLTAGE, "母线电压", "V[Bus]", SignalModel.U16, keepFraction: true);
 
             Signals.Add(BusCurrentSignal);
             Signals.Add(MotorSpeedSignal);
@@ -239,6 +267,8 @@ namespace TestingSoftware.ViewModels
             Signals.Add(HistoricalFaultCodeSignal);
             Signals.Add(IqCurrentSignal);
             Signals.Add(IdCurrentSignal);
+            Signals.Add(McuTemperatureSignal);
+            Signals.Add(BusVoltageSignal);
 
             // 使用出厂默认标定参数（工程加载后会用工程里的 RShunt/Aop 覆盖）。
             Configure(null);
@@ -381,6 +411,20 @@ namespace TestingSoftware.ViewModels
         public string IdCurrentText => !_phaseCurrentChannelEnabled
             ? "N/A"
             : (_dataValid ? $"{_idCurrent:F2}" : StaleText);
+
+        /// <summary>
+        /// MCU 温度显示值（℃）；通道未启用显示 N/A，数据无效（断连 / 超时）显示 FF。
+        /// </summary>
+        public string McuTemperatureText => !_mcuTemperatureChannelEnabled
+            ? "N/A"
+            : (_dataValid ? $"{_mcuTemperature:F1} ℃" : StaleText);
+
+        /// <summary>
+        /// 母线电压显示值（V）；通道未启用显示 N/A，数据无效（断连 / 超时）显示 FF。
+        /// </summary>
+        public string BusVoltageText => !_busVoltageChannelEnabled
+            ? "N/A"
+            : (_dataValid ? $"{_busVoltage:F1} V" : StaleText);
 
         /// <summary>
         /// 相电流曲线是否可显示真实数值（通道启用且数据有效）。
@@ -529,7 +573,9 @@ namespace TestingSoftware.ViewModels
                     historicalFault,
                     ToDouble(IqCurrentSignal),
                     ToDouble(IdCurrentSignal),
-                    _phaseCurrentFromFrame());
+                    _phaseCurrentFromFrame(),
+                    ToDouble(McuTemperatureSignal),
+                    ToDouble(BusVoltageSignal));
             }
             catch (Exception ex)
             {
@@ -726,6 +772,16 @@ namespace TestingSoftware.ViewModels
                             continue;
                         }
 
+                        if (signal == McuTemperatureSignal && !_mcuTemperatureChannelEnabled)
+                        {
+                            continue;
+                        }
+
+                        if (signal == BusVoltageSignal && !_busVoltageChannelEnabled)
+                        {
+                            continue;
+                        }
+
                         _dynamicDid.AddSignal(signal);
                     }
 
@@ -754,6 +810,22 @@ namespace TestingSoftware.ViewModels
                         continue;
                     }
 
+                    if (_mcuTemperatureChannelEnabled)
+                    {
+                        _mcuTemperatureChannelEnabled = false;
+                        Log.Warning("实时监控：2C 带上 MCU 温度(0x0704)定义失败(返回 {Result})，摘掉该通道后重试", result);
+                        OnPropertyChanged(nameof(McuTemperatureText));
+                        continue;
+                    }
+
+                    if (_busVoltageChannelEnabled)
+                    {
+                        _busVoltageChannelEnabled = false;
+                        Log.Warning("实时监控：2C 带上母线电压(0x0717)定义失败(返回 {Result})，摘掉该通道后重试", result);
+                        OnPropertyChanged(nameof(BusVoltageText));
+                        continue;
+                    }
+
                     if (_historicalFaultChannelEnabled)
                     {
                         _historicalFaultChannelEnabled = false;
@@ -777,6 +849,16 @@ namespace TestingSoftware.ViewModels
                 if (!_phaseCurrentChannelEnabled)
                 {
                     Log.Warning("实时监控：Iq/Id(0x0713)通道未启用，相电流显示 N/A");
+                }
+
+                if (!_mcuTemperatureChannelEnabled)
+                {
+                    Log.Warning("实时监控：MCU 温度(0x0704)通道未启用，界面显示 N/A");
+                }
+
+                if (!_busVoltageChannelEnabled)
+                {
+                    Log.Warning("实时监控：母线电压(0x0717)通道未启用，界面显示 N/A");
                 }
 
                 // 2) 先把 Uds 的周期帧过滤标识设为动态 DID 低字节，
@@ -1098,10 +1180,15 @@ namespace TestingSoftware.ViewModels
             _lastFrameMs = 0;
             _faultCode = 0;
             _historicalFaultCode = 0;
+            _mcuTemperature = 0;
+            _busVoltage = 0;
             // 每次连接都重新尝试带上历史故障通道，避免一次失败后永久降级
             _historicalFaultChannelEnabled = true;
             // Iq/Id 同理：一次定义失败不代表以后都不支持，下次连接重试
             _phaseCurrentChannelEnabled = true;
+            // MCU 温度 / 母线电压同样按“本次连接临时降级、下次连接重试”处理
+            _mcuTemperatureChannelEnabled = true;
+            _busVoltageChannelEnabled = true;
 
             InvalidateData("连接重置");
 
@@ -1200,6 +1287,8 @@ namespace TestingSoftware.ViewModels
             OnPropertyChanged(nameof(PhaseCurrentText));
             OnPropertyChanged(nameof(IqCurrentText));
             OnPropertyChanged(nameof(IdCurrentText));
+            OnPropertyChanged(nameof(McuTemperatureText));
+            OnPropertyChanged(nameof(BusVoltageText));
             OnPropertyChanged(nameof(PhaseCurrentValue));
             OnPropertyChanged(nameof(DataValid));
             OnPropertyChanged(nameof(FrameRateText));
@@ -1289,6 +1378,10 @@ namespace TestingSoftware.ViewModels
                 phaseRangeChanged = true;
             }
 
+            // MCU 温度 / 母线电压：后加通道，未启用时保持 0，界面由 Text 属性显示 N/A
+            _mcuTemperature = ToDouble(McuTemperatureSignal);
+            _busVoltage = ToDouble(BusVoltageSignal);
+
             AppendPhaseCurrentSample(_phaseCurrent);
 
             OnPropertyChanged(nameof(BusCurrentText));
@@ -1306,6 +1399,8 @@ namespace TestingSoftware.ViewModels
             OnPropertyChanged(nameof(PhaseCurrentText));
             OnPropertyChanged(nameof(IqCurrentText));
             OnPropertyChanged(nameof(IdCurrentText));
+            OnPropertyChanged(nameof(McuTemperatureText));
+            OnPropertyChanged(nameof(BusVoltageText));
             OnPropertyChanged(nameof(PhaseCurrentValue));
             OnPropertyChanged(nameof(DataValid));
             OnPropertyChanged(nameof(FrameRateText));
@@ -1320,8 +1415,8 @@ namespace TestingSoftware.ViewModels
             if (recoveringFromInvalid)
             {
                 Log.Information(
-                    "实时监控：收到有效帧，FF 取消 → 母线 {Bus:F1}A / 转速 {Speed:F0}RPM / 温度 {Temp:F1}℃ / 故障 0x{Fault:X4} / 历史故障 0x{Historical:X4} / Iq {Iq:F2}A / Id {Id:F2}A / 相电流 {Phase:F2}A",
-                    _busCurrent, _motorSpeed, _motorTemperature, _faultCode, _historicalFaultCode, _iqCurrent, _idCurrent, _phaseCurrent);
+                    "实时监控：收到有效帧，FF 取消 → 母线 {Bus:F1}A / 转速 {Speed:F0}RPM / 温度 {Temp:F1}℃ / 故障 0x{Fault:X4} / 历史故障 0x{Historical:X4} / Iq {Iq:F2}A / Id {Id:F2}A / 相电流 {Phase:F2}A / MCU温度 {McuTemp:F1}℃ / 母线电压 {BusVolt:F1}V",
+                    _busCurrent, _motorSpeed, _motorTemperature, _faultCode, _historicalFaultCode, _iqCurrent, _idCurrent, _phaseCurrent, _mcuTemperature, _busVoltage);
             }
         }
 
@@ -1381,7 +1476,7 @@ namespace TestingSoftware.ViewModels
             }
         }
 
-        private static SignalViewModel CreateSignal(UInt16 id, string name, string unit, int type, byte offset = 1)
+        private static SignalViewModel CreateSignal(UInt16 id, string name, string unit, int type, byte offset = 1, bool keepFraction = false)
         {
             SignalModel model = new SignalModel
             {
@@ -1389,7 +1484,8 @@ namespace TestingSoftware.ViewModels
                 Name = name,
                 Unit = unit,
                 Type = type,
-                Offset = offset
+                Offset = offset,
+                KeepRawFraction = keepFraction
             };
 
             return new SignalViewModel(model);

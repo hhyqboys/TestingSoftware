@@ -606,12 +606,16 @@ namespace TestingSoftware.ViewModels
 
                 case SignalModel.S16:
                     Int16 s16 = DiagService.SwapS16(reader.ReadInt16());
-                    _value = f32 = _model.Affine != null ? (Int16)_model.Affine.Foward(s16) : s16;
+                    _value = f32 = _model.Affine != null
+                        ? (_model.KeepRawFraction ? (float)_model.Affine.Foward(s16) : (Int16)_model.Affine.Foward(s16))
+                        : s16;
                     break;
 
                 case SignalModel.U16:
                     UInt16 u16 = DiagService.Swap16(reader.ReadUInt16());
-                    _value = f32 = _model.Affine != null ? (UInt16)_model.Affine.Foward(u16) : u16;
+                    _value = f32 = _model.Affine != null
+                        ? (_model.KeepRawFraction ? (float)_model.Affine.Foward(u16) : (UInt16)_model.Affine.Foward(u16))
+                        : u16;
 
                     break;
 

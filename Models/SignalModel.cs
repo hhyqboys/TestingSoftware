@@ -89,6 +89,13 @@ namespace TestingSoftware.Models
         /// </summary>
         public bool IsTwo { get; set; } = false;
 
+        /// <summary>
+        /// 解析时保留仿射变换后的小数部分（默认沿用旧行为：转成整型）。
+        /// 母线电压这类 LSB 很小的量取整会丢掉接近 1V，必须单独打开。
+        /// </summary>
+        [XmlIgnore]
+        public bool KeepRawFraction { get; set; } = false;
+
 
 
 
