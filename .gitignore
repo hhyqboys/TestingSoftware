@@ -361,3 +361,6 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+# 第三方二进制库：Lib 下的 x64/x86 为 csproj 的 EmbeddedResource，必须入库
+!Lib/x64/
+!Lib/x86/
