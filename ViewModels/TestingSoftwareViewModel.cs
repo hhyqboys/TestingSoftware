@@ -1962,6 +1962,243 @@ namespace TestingSoftware.ViewModels
             return 0;
         }
 
+        #region 启动判断：负转速看守 + 停机指令
+
+        /// <summary>启动判断任务名关键字（XML 工程配置里的任务名）。</summary>
+        private const string StartupJudgeJobKeyword = "启动判断";
+
+        /// <summary>负转速持续判定窗口（毫秒）：连续为负超过该时长即下发停机指令。</summary>
+        private const int StartupNegativeSpeedWindowMs = 500;
+
+        /// <summary>负转速采样周期（毫秒）。</summary>
+        private const int StartupSpeedSampleIntervalMs = 50;
+
+        /// <summary>停机例程 Id（31 02 02 01）。</summary>
+        private const ushort ROUTINE_MOTOR_STOP = 0x0201;
+
+        /// <summary>停机例程的目标转速（U32，RPM）。</summary>
+        private const uint ROUTINE_MOTOR_STOP_VALUE = 1500;
+
+        /// <summary>停机指令下发尝试次数（总线被其它请求占用时重发）。</summary>
+        private const int MotorStopSendAttempts = 3;
+
+        /// <summary>停机指令重发间隔（毫秒）。</summary>
+        private const int MotorStopSendRetryDelayMs = 200;
+
+        private CancellationTokenSource? _startupSpeedWatchCts;
+        private Task? _startupSpeedWatchTask;
+        private bool _startupNegativeSpeedTripped;
+
+        /// <summary>是否“启动判断”任务（按任务名匹配，配置里改名字后自动失效）。</summary>
+        private static bool IsStartupJudgeJob(Job job)
+            => job != null && !string.IsNullOrWhiteSpace(job.JobName)
+               && job.JobName.Contains(StartupJudgeJobKeyword, StringComparison.Ordinal);
+
+        /// <summary>启动任务的负转速看守（非启动判断任务直接忽略）。</summary>
+        private void StartStartupSpeedWatch(Job job)
+        {
+            if (!IsStartupJudgeJob(job)) return;
+
+            try { _startupSpeedWatchCts?.Cancel(); } catch { }
+            _startupSpeedWatchCts?.Dispose();
+
+            _startupNegativeSpeedTripped = false;
+            var cts = new CancellationTokenSource();
+            _startupSpeedWatchCts = cts;
+            Log.Information($"启动判断：开启负转速看守（连续负值 {StartupNegativeSpeedWindowMs}ms 触发 31 02 停机）");
+            _startupSpeedWatchTask = Task.Run(() => WatchNegativeSpeedAsync(job, cts.Token));
+        }
+
+        /// <summary>结束负转速看守并等待其退出（避免任务收尾时还有停机指令在途）。</summary>
+        private async Task StopStartupSpeedWatchAsync()
+        {
+            var cts = _startupSpeedWatchCts;
+            var task = _startupSpeedWatchTask;
+            _startupSpeedWatchCts = null;
+            _startupSpeedWatchTask = null;
+            if (cts == null) return;
+
+            try { cts.Cancel(); } catch { }
+            if (task != null)
+            {
+                try
+                {
+                    await task;
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    Log.Debug(ex, "启动判断：负转速看守退出异常");
+                }
+            }
+            cts.Dispose();
+        }
+
+        /// <summary>
+        /// 采样实时转速（2A 主动上传的 0x0903），连续为负达到窗口即下发停机指令。
+        /// 只用主动上报数据，不额外发 UDS 请求，避免与任务内的 22 判定抢总线。
+        /// </summary>
+        private async Task WatchNegativeSpeedAsync(Job job, CancellationToken ct)
+        {
+            long negativeSinceMs = 0;
+            bool warnedNoRealtime = false;
+
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(StartupSpeedSampleIntervalMs, ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                if (!Monitor.IsMonitoring)
+                {
+                    negativeSinceMs = 0;
+                    if (!warnedNoRealtime)
+                    {
+                        warnedNoRealtime = true;
+                        Log.Warning("启动判断：实时监控未开启，负转速看守暂不生效（仍由任务内 22 09-03 判定转速）");
+                    }
+                    continue;
+                }
+
+                long now = HighResolutionTimer.Milliseconds;
+                long lastFrameMs = Monitor.LastFrameMs;
+                if (lastFrameMs <= 0 || now - lastFrameMs > RealtimeSpeedValidMs)
+                {
+                    // 数据过期：旧值不能用来判负，避免误发停机
+                    negativeSinceMs = 0;
+                    continue;
+                }
+
+                double rpm = Monitor.CurrentMotorSpeed;
+                if (rpm < 0)
+                {
+                    if (negativeSinceMs == 0)
+                    {
+                        negativeSinceMs = now;
+                        Log.Debug($"启动判断：检测到负转速 {rpm:F0} RPM，开始计时");
+                    }
+
+                    if (now - negativeSinceMs >= StartupNegativeSpeedWindowMs && !_startupNegativeSpeedTripped)
+                    {
+                        _startupNegativeSpeedTripped = true;
+                        Log.Warning($"启动判断：转速连续为负超过 {StartupNegativeSpeedWindowMs}ms（当前 {rpm:F0} RPM），下发停机指令 31 02 02 01");
+                        NotifyStatusSafe($"转速持续为负({rpm:F0}RPM)，已下发停机指令");
+                        await SendMotorStopRoutineAsync(job);
+                        return;
+                    }
+                }
+                else
+                {
+                    if (negativeSinceMs != 0)
+                    {
+                        Log.Debug($"启动判断：转速恢复为非负 {rpm:F0} RPM，负值计时清零");
+                    }
+                    negativeSinceMs = 0;
+                }
+            }
+        }
+
+        /// <summary>后台线程写界面状态（失败忽略，不影响停机动作）。</summary>
+        private void NotifyStatusSafe(string text)
+        {
+            try
+            {
+                var app = Application.Current;
+                if (app?.Dispatcher != null && !app.Dispatcher.CheckAccess())
+                {
+                    app.Dispatcher.InvokeAsync(() => TestStatusInfo = text);
+                }
+                else
+                {
+                    TestStatusInfo = text;
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Debug(ex, "刷新状态文本失败");
+            }
+        }
+
+        /// <summary>下发 31 02 02 01 停止电机例程（StructValue = 1500 RPM）。</summary>
+        private async Task SendMotorStopRoutineAsync(Job job)
+        {
+            string jobName = string.IsNullOrWhiteSpace(job?.JobName) ? StartupJudgeJobKeyword : job!.JobName;
+            string lastError = string.Empty;
+
+            for (int attempt = 1; attempt <= MotorStopSendAttempts; attempt++)
+            {
+                try
+                {
+                    if (!_udsService.Running)
+                    {
+                        await _udsService.StartAsync();
+                    }
+
+                    Service31 stopRoutine = new Service31
+                    {
+                        Id = ROUTINE_MOTOR_STOP,
+                        Subfunc = Service31.STOP_ROUTINE,
+                        BuildPayload = writer =>
+                        {
+                            // Type=5(U32) Length=4：目标转速，大端写入
+                            writer.Write(DiagService.Swap32(ROUTINE_MOTOR_STOP_VALUE));
+                            return 0;
+                        }
+                    };
+
+                    Pdu? pdu = await _udsService.Request(stopRoutine.BuildRequest());
+                    stopRoutine.BuildPayload = null;
+
+                    if (pdu == null)
+                    {
+                        lastError = "无应答";
+                        Log.Warning($"启动判断：停机指令无应答（第{attempt}次，31 02 02 01）");
+                    }
+                    else
+                    {
+                        int result = stopRoutine.ParseResponse(pdu);
+                        if (result == 0)
+                        {
+                            Log.Information($"启动判断：停机指令执行成功（31 02 02 01，目标 {ROUTINE_MOTOR_STOP_VALUE} RPM）");
+                            Monitor.CsvEvent("停机指令", $"[{jobName}] 转速持续为负，已下发 31 02 02 01 停机，执行成功");
+                            return;
+                        }
+
+                        lastError = $"返回码 {result}";
+                        Log.Warning($"启动判断：电机停止指令执行失败（第{attempt}次，返回 {result}）");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex.Message;
+                    Log.Error(ex, $"启动判断：下发停机指令异常（第{attempt}次）");
+                }
+
+                if (attempt < MotorStopSendAttempts)
+                {
+                    try
+                    {
+                        await Task.Delay(MotorStopSendRetryDelayMs);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            Log.Error($"启动判断：电机停止指令执行失败，{MotorStopSendAttempts} 次尝试均未成功（{lastError}）");
+            Monitor.CsvEvent("停机指令", $"[{jobName}] 转速持续为负，31 02 02 01 停机失败:{lastError}");
+            NotifyStatusSafe($"停机指令执行失败：{lastError}");
+        }
+
+        #endregion
+
         /// <summary>
         /// 重新测试
         /// </summary>
@@ -2154,6 +2391,8 @@ namespace TestingSoftware.ViewModels
                         }
                         continue;
                     }
+                    // 启动判断任务：任务执行期间并行看守实时转速，连续为负 0.5s 立即下发停机指令
+                    StartStartupSpeedWatch(job);
                     try
                     {
                         int CycleNumber = 0;
@@ -2826,7 +3065,13 @@ namespace TestingSoftware.ViewModels
                                  && !ct.IsCancellationRequested);
 
                         // 循环结束：只有 RUNNING 才算成功（重试成功已恢复为 RUNNING）
-                        if (job.Status == JOB_RUNNING)
+                        if (job.Status == JOB_RUNNING && IsStartupJudgeJob(job) && _startupNegativeSpeedTripped)
+                        {
+                            // 触发过停机：即使本轮转速判定恰好跑完，也不允许判通过
+                            Log.Information($"执行任务失败:{job.JobName}-转速持续为负，已下发停机指令");
+                            JobStatusChanged(job, JOB_FAIL, "转速持续为负，已下发停机指令");
+                        }
+                        else if (job.Status == JOB_RUNNING)
                         {
                             Log.Information($"执行任务完成:{job.JobName}");
                             JobStatusChanged(job, JOB_PASS, "测试成功");
@@ -2846,6 +3091,8 @@ namespace TestingSoftware.ViewModels
                     }
                     finally
                     {
+                        // 先收掉负转速看守，避免任务收尾后还有停机指令在途
+                        await StopStartupSpeedWatchAsync();
                         // 跳过 IO 模块：任务结束后也不再对 IO 模块做 DO/AO 复位
                         if (!SkipIoModules)
                         {

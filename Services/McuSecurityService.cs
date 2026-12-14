@@ -37,18 +37,29 @@ namespace TestingSoftware.Services
             _uds = uds ?? throw new ArgumentNullException(nameof(uds));
         }
 
+        /// <summary>22 F1 86 读取诊断等级的最大尝试次数（首次 + 失败重试 2 次）。</summary>
+        private const int DiagLevelReadAttempts = 3;
+
+        /// <summary>读取诊断等级失败后的重试间隔（毫秒）。</summary>
+        private const int DiagLevelRetryDelayMs = 120;
+
         /// <summary>
-        /// Get the diagnostic security level
+        /// 单次读取诊断等级（22 F1 86）。
         /// </summary>
-        /// <returns>The security level (e.g., 1 = unlocked, 0 or other = locked).</returns>
-        private async Task<int> GetMcuLevel()
+        /// <returns>ok=false：本次通讯失败（无应答 / 应答过短 / 异常）；ok=true：level 为解析结果（解析异常按 0 处理）。</returns>
+        private async Task<(bool ok, int level)> TryReadMcuLevelAsync()
         {
-            int level = 0;
-            Service22 service22 = new Service22();
-            service22.Id = DID_MCU_DIAG_LEVEL;
-            Pdu? pdu = await _uds.Request(service22.BuildRequest());
-            if (pdu?.Data != null && pdu.Data.Length >= 4)
+            try
             {
+                Service22 service22 = new Service22();
+                service22.Id = DID_MCU_DIAG_LEVEL;
+                Pdu? pdu = await _uds.Request(service22.BuildRequest());
+                if (pdu?.Data == null || pdu.Data.Length < 4)
+                {
+                    return (false, -1);
+                }
+
+                int level = 0;
                 try
                 {
                     using (var reader = new BinaryReader(new MemoryStream(pdu.Data)))
@@ -61,12 +72,59 @@ namespace TestingSoftware.Services
                 {
                     level = 0;
                 }
+                return (true, level);
             }
-            else
+            catch (Exception ex)
             {
+                Log.Debug(ex, "读取诊断等级 22 F1 86 异常");
+                return (false, -1);
+            }
+        }
+
+        /// <summary>
+        /// 读取诊断等级，失败后重试 2 次（共 3 次尝试）。
+        /// </summary>
+        /// <returns>ok=false：3 次尝试均失败。</returns>
+        private async Task<(bool ok, int level)> ReadMcuLevelWithRetryAsync()
+        {
+            for (int attempt = 1; attempt <= DiagLevelReadAttempts; attempt++)
+            {
+                var read = await TryReadMcuLevelAsync();
+                if (read.ok)
+                {
+                    return read;
+                }
+
+                if (attempt < DiagLevelReadAttempts)
+                {
+                    Log.Warning($"读取诊断等级 22 F1 86 失败(第{attempt}次)，{DiagLevelRetryDelayMs}ms 后重试");
+                    try
+                    {
+                        await Task.Delay(DiagLevelRetryDelayMs);
+                    }
+                    catch
+                    {
+                        // 延时被取消不影响重试判定
+                    }
+                }
+            }
+
+            return (false, -1);
+        }
+
+        /// <summary>
+        /// Get the diagnostic security level
+        /// </summary>
+        /// <returns>The security level (e.g., 1 = unlocked, 0 or other = locked).</returns>
+        private async Task<int> GetMcuLevel()
+        {
+            var read = await ReadMcuLevelWithRetryAsync();
+            if (!read.ok)
+            {
+                Log.Warning($"读取诊断等级 22 F1 86 重试 {DiagLevelReadAttempts} 次仍失败");
                 throw new Exception("通讯失败");
             }
-            return level;
+            return read.level;
         }
 
         /// <summary>
@@ -75,24 +133,15 @@ namespace TestingSoftware.Services
         /// <returns>The security level (e.g., 1 = unlocked, 0 or other = locked).</returns>
         private async Task<int> GetMcuLevelNoPop()
         {
-            int level = -1;
-            try
+            // 与 GetMcuLevel 同一套重试策略，只是失败时不抛异常，按“读不到”返回 -1
+            var read = await ReadMcuLevelWithRetryAsync();
+            if (read.ok)
             {
-                Service22 service22 = new Service22();
-                service22.Id = DID_MCU_DIAG_LEVEL;
-                Pdu? pdu = await _uds.Request(service22.BuildRequest());
-                if (pdu?.Data != null && pdu.Data.Length >= 4)
-                {
-                    using (var reader = new BinaryReader(new MemoryStream(pdu.Data)))
-                    {
-                        reader.BaseStream.Seek(3, SeekOrigin.Begin); // Skip SID + DID (3 bytes)
-                        level = reader.ReadByte();
-                    }
-                }
+                return read.level;
             }
-            catch { }
 
-            return level;
+            Log.Debug($"读取诊断等级 22 F1 86 重试 {DiagLevelReadAttempts} 次仍失败（按未解锁处理）");
+            return -1;
         }
 
         /// <summary>
