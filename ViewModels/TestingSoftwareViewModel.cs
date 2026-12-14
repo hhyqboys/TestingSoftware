@@ -2087,7 +2087,7 @@ namespace TestingSoftware.ViewModels
                     {
                         _startupNegativeSpeedTripped = true;
                         Log.Warning($"启动判断：转速连续为负超过 {StartupNegativeSpeedWindowMs}ms（当前 {rpm:F0} RPM），下发停机指令 31 02 02 01");
-                        NotifyStatusSafe($"转速持续为负({rpm:F0}RPM)，已下发停机指令");
+                        NotifyStatusSafe($"转速为负，对其失败，请下电后重新测试({rpm:F0}RPM)");
                         await SendMotorStopRoutineAsync(job);
                         return;
                     }
@@ -3068,8 +3068,8 @@ namespace TestingSoftware.ViewModels
                         if (job.Status == JOB_RUNNING && IsStartupJudgeJob(job) && _startupNegativeSpeedTripped)
                         {
                             // 触发过停机：即使本轮转速判定恰好跑完，也不允许判通过
-                            Log.Information($"执行任务失败:{job.JobName}-转速持续为负，已下发停机指令");
-                            JobStatusChanged(job, JOB_FAIL, "转速持续为负，已下发停机指令");
+                            Log.Information($"执行任务失败:{job.JobName}-转速为负，对其失败，请下电后重新测试");
+                            JobStatusChanged(job, JOB_FAIL, "转速为负，对其失败，请下电后重新测试");
                         }
                         else if (job.Status == JOB_RUNNING)
                         {
