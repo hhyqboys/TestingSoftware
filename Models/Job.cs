@@ -44,6 +44,22 @@ namespace TestingSoftware.Models
         public int CycleDelayTimeMs { get; set; } = 100;
         public int StartDelayTimeMs { get; set; } = 100;
 
+        /// <summary>
+        /// 动作完成后保持/等待时间（ms）。与 StartDelayTimeMs 相对：
+        /// StartDelayTimeMs 是动作前等待，EndDelayTimeMs 是任务里的服务执行完之后再保持多久。
+        /// 典型用途：按下 P 挡后保持 1.5s，再由下一个任务松开。
+        /// </summary>
+        [Description("动作完成后保持等待时间ms（动作后延时）")]
+        public int EndDelayTimeMs { get; set; } = 0;
+
+        /// <summary>
+        /// 任务结束后是否保持 DO/AO 输出、不做复位。
+        /// 默认 false：任务收尾把 DO/AO 全部归零；需要跨任务保持输出的动作（如按住 P 挡）置 true，
+        /// 由下一个任务显式写回 0。
+        /// </summary>
+        [Description("任务结束后保持DO/AO输出不复位（跨任务保持输出时置true）")]
+        public bool KeepOutput { get; set; } = false;
+
         [Description("任务循环次数 1-65535")]
         public int CycleNumber { get; set; } = 1;
 

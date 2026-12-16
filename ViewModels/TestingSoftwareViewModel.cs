@@ -3064,6 +3064,13 @@ namespace TestingSoftware.ViewModels
                                   || (stepService != null && job.Status == JOB_RUNNING && !stepDone))
                                  && !ct.IsCancellationRequested);
 
+                        // 动作完成后保持等待（如按下 P 挡后保持 1.5s，再由下一个任务松开）
+                        if (job.EndDelayTimeMs > 0 && !ct.IsCancellationRequested)
+                        {
+                            Log.Information($"任务动作完成后保持等待 {job.EndDelayTimeMs}ms:{job.JobName}");
+                            await Task.Delay(job.EndDelayTimeMs, ct);
+                        }
+
                         // 循环结束：只有 RUNNING 才算成功（重试成功已恢复为 RUNNING）
                         if (job.Status == JOB_RUNNING && IsStartupJudgeJob(job) && _startupNegativeSpeedTripped)
                         {
@@ -3094,7 +3101,8 @@ namespace TestingSoftware.ViewModels
                         // 先收掉负转速看守，避免任务收尾后还有停机指令在途
                         await StopStartupSpeedWatchAsync();
                         // 跳过 IO 模块：任务结束后也不再对 IO 模块做 DO/AO 复位
-                        if (!SkipIoModules)
+                        // KeepOutput=true 的任务（如按住 P 挡）退出时保持输出，由下一个任务显式写回 0
+                        if (!SkipIoModules && !job.KeepOutput)
                         {
                             try
                             {
