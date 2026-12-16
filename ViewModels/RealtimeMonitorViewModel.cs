@@ -61,6 +61,9 @@ namespace TestingSoftware.ViewModels
         /// <summary>电机状态所用源 DID：0x0701，U8，按枚举表翻译成文字（ICL_WAIT / IDLE / RUN …）。</summary>
         public const UInt16 DID_MOTOR_STATE = 0x701;
 
+        /// <summary>档位所用源 DID：0x0D102，U8，按档位枚举表翻译成文字（P / R / N / 1~5 挡）。</summary>
+        public const UInt16 DID_GEAR_POSITION = 0xD102;
+
         /// <summary>
         /// 电机状态枚举（与工程 XML 里 MOTOR_STATE 的 Table 一致）。
         /// </summary>
@@ -78,6 +81,21 @@ namespace TestingSoftware.ViewModels
             [9] = "FAULT_NOW",
             [10] = "FAULT_OVER",
             [11] = "WAIT_STOP"
+        };
+
+        /// <summary>
+        /// 档位枚举（与固件 GEAR_* 定义一致）：0=PARK 1=REVERSE 2=NEUTRAL 3~7=DRIVE1~5。
+        /// </summary>
+        private static readonly Dictionary<int, string> GearPositionNames = new Dictionary<int, string>
+        {
+            [0] = "P挡",
+            [1] = "R挡",
+            [2] = "N挡",
+            [3] = "1档",
+            [4] = "2档",
+            [5] = "3档",
+            [6] = "4档",
+            [7] = "5挡"
         };
 
         /// <summary>相电流曲线保留的采样点数（100ms 一帧 ≈ 30 秒窗口）。</summary>
@@ -126,6 +144,12 @@ namespace TestingSoftware.ViewModels
         /// <summary>数据新鲜度看门狗（500ms 一次）：Windows 断连事件会晚到，这里按帧时间自行判定。</summary>
         private readonly DispatcherTimer _staleTimer;
 
+        /// <summary>后台兜底开启周期（毫秒）：首轮重试失败后，每 5s 尝试开启一次主动上报，直到成功。</summary>
+        private const int BackgroundRetryIntervalMs = 5000;
+
+        /// <summary>后台兜底开启定时器：首轮重试失败后每 <see cref="BackgroundRetryIntervalMs"/> 重试一次。</summary>
+        private DispatcherTimer? _retryTimer;
+
         private double _busCurrent;
         private double _motorSpeed;
         private double _motorTemperature;
@@ -153,8 +177,14 @@ namespace TestingSoftware.ViewModels
         /// <summary>电机状态（0x0701）通道是否参与 2C 定义；固件不认 0x0701 时置 false，下次连接重试。</summary>
         private bool _motorStateChannelEnabled = true;
 
+        /// <summary>档位（0x0D102）通道是否参与 2C 定义；固件不认 0x0D102 时置 false，下次连接重试。</summary>
+        private bool _gearChannelEnabled = true;
+
         /// <summary>电机状态原始枚举值（0x0701，U8）。</summary>
         private int _motorState;
+
+        /// <summary>档位原始枚举值（0x0D102，U8）。</summary>
+        private int _gearPosition;
 
         /// <summary>母线电流历史峰值（只增不减，用于锁定仪表量程）。</summary>
         private double _busCurrentPeak;
@@ -252,6 +282,11 @@ namespace TestingSoftware.ViewModels
         public SignalViewModel MotorStateSignal { get; }
 
         /// <summary>
+        /// 档位监控通道（0x0D102，U8）：界面上翻成文字显示，与电机状态同一行，不画曲线。
+        /// </summary>
+        public SignalViewModel GearPositionSignal { get; }
+
+        /// <summary>
         /// 参与动态 DID 定义的全部通道，顺序即上报解析顺序。
         /// </summary>
         public List<SignalViewModel> Signals { get; } = new List<SignalViewModel>();
@@ -314,6 +349,8 @@ namespace TestingSoftware.ViewModels
             BusVoltageSignal = CreateSignal(DID_BUS_VOLTAGE, "母线电压", "V[Bus]", SignalModel.U16, keepFraction: true);
             // 电机状态：U8 枚举（0x0701），界面按 MotorStateNames 翻成文字，不画曲线
             MotorStateSignal = CreateSignal(DID_MOTOR_STATE, "电机状态", "N/A", SignalModel.U8);
+            // 档位：U8 枚举（0x0D102），界面按 GearPositionNames 翻成文字，与电机状态同行
+            GearPositionSignal = CreateSignal(DID_GEAR_POSITION, "档位", "N/A", SignalModel.U8);
 
             Signals.Add(BusCurrentSignal);
             Signals.Add(MotorSpeedSignal);
@@ -326,6 +363,7 @@ namespace TestingSoftware.ViewModels
             Signals.Add(McuTemperatureSignal);
             Signals.Add(BusVoltageSignal);
             Signals.Add(MotorStateSignal);
+            Signals.Add(GearPositionSignal);
 
             // 使用出厂默认标定参数（工程加载后会用工程里的 RShunt/Aop 覆盖）。
             Configure(null);
@@ -518,6 +556,29 @@ namespace TestingSoftware.ViewModels
         public bool MotorStateIsFault => _motorStateChannelEnabled && _dataValid && (_motorState == 9 || _motorState == 10);
 
         /// <summary>
+        /// 档位显示文本：通道未启用显示 N/A，数据无效显示 FF，
+        /// 否则按 0x0D102 的枚举表翻译（P挡 / R挡 / N挡 / 1~5 档），未知值带上原始码。
+        /// </summary>
+        public string GearText
+        {
+            get
+            {
+                if (!_gearChannelEnabled) return "N/A";
+                if (!_dataValid) return StaleText;
+
+                return GearPositionNames.TryGetValue(_gearPosition, out string? gearName)
+                    ? gearName
+                    : $"未知({_gearPosition})";
+            }
+        }
+
+        /// <summary>档位是否有效（通道启用且数据有效），用于界面着色。</summary>
+        public bool GearValid => _gearChannelEnabled && _dataValid;
+
+        /// <summary>档位原始枚举值（0x0D102），未收到数据时为 0。</summary>
+        public int GearValue => _gearPosition;
+
+        /// <summary>
         /// 相电流曲线是否可显示真实数值（通道启用且数据有效）。
         /// </summary>
         public bool PhaseCurrentValid => _phaseCurrentChannelEnabled && _dataValid;
@@ -669,6 +730,9 @@ namespace TestingSoftware.ViewModels
                     ToDouble(BusVoltageSignal),
                     MotorStateNames.TryGetValue((int)Math.Round(ToDouble(MotorStateSignal), MidpointRounding.AwayFromZero), out string? stateName)
                         ? stateName
+                        : string.Empty,
+                    GearPositionNames.TryGetValue((int)Math.Round(ToDouble(GearPositionSignal), MidpointRounding.AwayFromZero), out string? gearName)
+                        ? gearName
                         : string.Empty);
             }
             catch (Exception ex)
@@ -853,6 +917,7 @@ namespace TestingSoftware.ViewModels
                 _mcuTemperatureChannelEnabled = true;
                 _busVoltageChannelEnabled = true;
                 _motorStateChannelEnabled = true;
+                _gearChannelEnabled = true;
                 OnPropertyChanged(nameof(PhaseCurrentValid));
                 OnPropertyChanged(nameof(BusVoltageValid));
                 OnPropertyChanged(nameof(PhaseCurrentText));
@@ -860,6 +925,8 @@ namespace TestingSoftware.ViewModels
                 OnPropertyChanged(nameof(MotorStateText));
                 OnPropertyChanged(nameof(MotorStateValid));
                 OnPropertyChanged(nameof(MotorStateIsFault));
+                OnPropertyChanged(nameof(GearText));
+                OnPropertyChanged(nameof(GearValid));
 
                 int result;
                 while (true)
@@ -897,6 +964,11 @@ namespace TestingSoftware.ViewModels
                             continue;
                         }
 
+                        if (signal == GearPositionSignal && !_gearChannelEnabled)
+                        {
+                            continue;
+                        }
+
                         _dynamicDid.AddSignal(signal);
                     }
 
@@ -914,12 +986,13 @@ namespace TestingSoftware.ViewModels
                         // 记一条“本次到底定义了哪些通道”：第二次测试没有曲线时，看这条日志就能判断
                         // 是 2C 把某些源 DID 摘掉了（界面会给 N/A），还是报文正常但数据没解析出来。
                         Log.Information(
-                            "实时监控：2C 定义成功（历史故障 {Hist}，Iq/Id {Phase}，MCU温度 {Mcu}，母线电压 {Volt}，电机状态 {State}）",
+                            "实时监控：2C 定义成功（历史故障 {Hist}，Iq/Id {Phase}，MCU温度 {Mcu}，母线电压 {Volt}，电机状态 {State}，档位 {Gear}）",
                             _historicalFaultChannelEnabled ? "已定义" : "已摘掉",
                             _phaseCurrentChannelEnabled ? "已定义" : "已摘掉",
                             _mcuTemperatureChannelEnabled ? "已定义" : "已摘掉",
                             _busVoltageChannelEnabled ? "已定义" : "已摘掉",
-                            _motorStateChannelEnabled ? "已定义" : "已摘掉");
+                            _motorStateChannelEnabled ? "已定义" : "已摘掉",
+                            _gearChannelEnabled ? "已定义" : "已摘掉");
                         break;
                     }
 
@@ -961,6 +1034,15 @@ namespace TestingSoftware.ViewModels
                         continue;
                     }
 
+                    if (_gearChannelEnabled)
+                    {
+                        _gearChannelEnabled = false;
+                        Log.Warning("实时监控：2C 带上档位(0x0D102)定义失败(返回 {Result})，摘掉该通道后重试", result);
+                        OnPropertyChanged(nameof(GearText));
+                        OnPropertyChanged(nameof(GearValid));
+                        continue;
+                    }
+
                     if (_historicalFaultChannelEnabled)
                     {
                         _historicalFaultChannelEnabled = false;
@@ -999,6 +1081,11 @@ namespace TestingSoftware.ViewModels
                 if (!_motorStateChannelEnabled)
                 {
                     Log.Warning("实时监控：电机状态(0x0701)通道未启用，界面显示 N/A");
+                }
+
+                if (!_gearChannelEnabled)
+                {
+                    Log.Warning("实时监控：档位(0x0D102)通道未启用，界面显示 N/A");
                 }
 
                 // 2) 先把 Uds 的周期帧过滤标识设为动态 DID 低字节，
@@ -1047,6 +1134,7 @@ namespace TestingSoftware.ViewModels
                 _lastNotifyMs = -UiNotifyMinIntervalMs;
 
                 IsMonitoring = true;
+                DisarmBackgroundRetry();
                 _cts = new CancellationTokenSource();
                 CancellationToken token = _cts.Token;
                 _rxTask = Task.Run(() => ReceiveLoopAsync(token), token);
@@ -1075,41 +1163,106 @@ namespace TestingSoftware.ViewModels
             long deadline = deadlineMs > 0 ? HighResolutionTimer.Milliseconds + deadlineMs : 0;
 
             int result = await StartAsync(deadline);
-            if (result == 0) return 0;
-            if (result == RESULT_START_TIMEOUT) return result;
-
-            for (int attempt = 1; attempt <= retryCount; attempt++)
+            if (result == 0)
             {
-                if (IsMonitoring) return 0;
-
-                if (deadline > 0 && HighResolutionTimer.Milliseconds + intervalMs >= deadline)
+                DisarmBackgroundRetry();
+                return 0;
+            }
+            if (result != RESULT_START_TIMEOUT)
+            {
+                for (int attempt = 1; attempt <= retryCount; attempt++)
                 {
-                    MonitorStatus = "主动上报开启超时，已放弃（实时信息显示 FF）";
-                    Log.Warning("实时监控：开启时限已到（已重试 {Attempt} 次），放弃开启主动上传，测试流程继续", attempt - 1);
-                    return RESULT_START_TIMEOUT;
+                    if (IsMonitoring)
+                    {
+                        DisarmBackgroundRetry();
+                        return 0;
+                    }
+
+                    if (deadline > 0 && HighResolutionTimer.Milliseconds + intervalMs >= deadline)
+                    {
+                        MonitorStatus = "主动上报开启超时，已放弃（实时信息显示 FF）";
+                        Log.Warning("实时监控：开启时限已到（已重试 {Attempt} 次），放弃开启主动上传，测试流程继续", attempt - 1);
+                        result = RESULT_START_TIMEOUT;
+                        break;
+                    }
+
+                    Log.Warning($"实时监控：开启失败（返回 {result}），{intervalMs}ms 后进行第 {attempt}/{retryCount} 次重试");
+                    MonitorStatus = $"主动上传开启失败（返回 {result}），第 {attempt}/{retryCount} 次重试中…";
+
+                    await Task.Delay(intervalMs);
+
+                    // 连接已断开就没必要继续重试
+                    if (!_uds.Running) break;
+
+                    result = await StartAsync(deadline);
+                    if (result == 0)
+                    {
+                        Log.Information($"实时监控：第 {attempt} 次重试成功");
+                        DisarmBackgroundRetry();
+                        return 0;
+                    }
+
+                    if (result == RESULT_START_TIMEOUT) break;
                 }
-
-                Log.Warning($"实时监控：开启失败（返回 {result}），{intervalMs}ms 后进行第 {attempt}/{retryCount} 次重试");
-                MonitorStatus = $"主动上传开启失败（返回 {result}），第 {attempt}/{retryCount} 次重试中…";
-
-                await Task.Delay(intervalMs);
-
-                // 连接已断开就没必要继续重试
-                if (!_uds.Running) break;
-
-                result = await StartAsync(deadline);
-                if (result == 0)
-                {
-                    Log.Information($"实时监控：第 {attempt} 次重试成功");
-                    return 0;
-                }
-
-                if (result == RESULT_START_TIMEOUT) return result;
             }
 
-            MonitorStatus = $"主动上传开启失败（返回 {result}），已重试 {retryCount} 次";
-            Log.Warning($"实时监控：重试结束仍未成功，最后返回 {result}");
+            if (IsMonitoring)
+            {
+                DisarmBackgroundRetry();
+                return 0;
+            }
+
+            // 首轮重试（含超时）仍未开启：不阻断测试流程，后台每 5s 再试一次，直到开启成功或链路断开
+            ArmBackgroundRetry(result);
             return result;
+        }
+
+        /// <summary>启动后台兜底重试定时器（已在运行时不重复启动）。</summary>
+        private void ArmBackgroundRetry(int lastResult)
+        {
+            if (_retryTimer != null) return;
+
+            _retryTimer = new DispatcherTimer(DispatcherPriority.Background)
+            {
+                Interval = TimeSpan.FromMilliseconds(BackgroundRetryIntervalMs)
+            };
+            _retryTimer.Tick += async (s, e) => await BackgroundRetryTickAsync();
+            _retryTimer.Start();
+
+            MonitorStatus = $"主动上报未开启（返回 {lastResult}），测试流程继续，后台每 {BackgroundRetryIntervalMs / 1000}s 重试一次";
+            Log.Warning("实时监控：首轮重试结束仍未开启（返回 {Result}），后台每 {Sec}s 重试一次主动上报，直到开启成功或链路断开", lastResult, BackgroundRetryIntervalMs / 1000);
+        }
+
+        /// <summary>停止后台兜底重试定时器。</summary>
+        private void DisarmBackgroundRetry()
+        {
+            if (_retryTimer == null) return;
+            _retryTimer.Stop();
+            _retryTimer = null;
+        }
+
+        /// <summary>后台兜底重试：链路在、监控未开时再尝试开启；成功或断连后退出定时器。</summary>
+        private async Task BackgroundRetryTickAsync()
+        {
+            if (IsMonitoring)
+            {
+                DisarmBackgroundRetry();
+                return;
+            }
+
+            if (!_uds.Running)
+            {
+                DisarmBackgroundRetry();
+                return;
+            }
+
+            MonitorStatus = "主动上报未开启，后台 5s 后重试…";
+            int result = await StartAsync(0);
+            if (result == 0)
+            {
+                Log.Information("实时监控：后台重试开启主动上报成功");
+                DisarmBackgroundRetry();
+            }
         }
 
         /// <summary>
@@ -1131,6 +1284,9 @@ namespace TestingSoftware.ViewModels
         /// <summary>真正的停止流程；调用方必须已持有 _lifecycleLock。</summary>
         private async Task<int> StopCoreAsync()
         {
+            // 停止后台兜底重试，避免停止后定时器又把主动上报拉起来
+            DisarmBackgroundRetry();
+
             // 先停止接收，避免解析线程与关闭命令互相干扰。
             _cts?.Cancel();
             if (_rxTask != null)
@@ -1326,6 +1482,7 @@ namespace TestingSoftware.ViewModels
             _iqCurrent = 0;
             _idCurrent = 0;
             _motorState = 0;
+            _gearPosition = 0;
 
             // 量程按“本次连接”重新起算：否则上一轮测试的大电流/高电压峰值会把新曲线压成一条贴底的直线
             _busCurrentPeak = 0;
@@ -1463,6 +1620,8 @@ namespace TestingSoftware.ViewModels
             OnPropertyChanged(nameof(MotorStateText));
             OnPropertyChanged(nameof(MotorStateValid));
             OnPropertyChanged(nameof(MotorStateIsFault));
+            OnPropertyChanged(nameof(GearText));
+            OnPropertyChanged(nameof(GearValid));
             OnPropertyChanged(nameof(DataValid));
             OnPropertyChanged(nameof(FrameRateText));
         }
@@ -1564,6 +1723,8 @@ namespace TestingSoftware.ViewModels
 
             // 电机状态（0x0701，U8）：只做文字显示，不进曲线
             _motorState = (int)Math.Round(ToDouble(MotorStateSignal), MidpointRounding.AwayFromZero);
+            // 档位（0x0D102，U8）：只做文字显示，不进曲线
+            _gearPosition = (int)Math.Round(ToDouble(GearPositionSignal), MidpointRounding.AwayFromZero);
 
             // 通道没在本次 2C 定义里（固件不认该源 DID）时不要入曲线：
             // 否则会画出贴底的一条 0 值直线，看起来像“有数据但图形没了”。
@@ -1605,6 +1766,9 @@ namespace TestingSoftware.ViewModels
             OnPropertyChanged(nameof(MotorStateValue));
             OnPropertyChanged(nameof(MotorStateValid));
             OnPropertyChanged(nameof(MotorStateIsFault));
+            OnPropertyChanged(nameof(GearText));
+            OnPropertyChanged(nameof(GearValue));
+            OnPropertyChanged(nameof(GearValid));
 
             if (busRangeChanged) OnPropertyChanged(nameof(BusCurrentMaximum));
             if (speedRangeChanged) OnPropertyChanged(nameof(MotorSpeedMaximum));

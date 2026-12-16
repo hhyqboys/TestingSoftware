@@ -387,7 +387,7 @@
                         </StackPanel>
                     </Border>
 
-                    <!--  电机状态（0x0701，U8 枚举按文字显示：ICL_WAIT / IDLE / RUN …）  -->
+                    <!--  电机状态 + 档位（0x0701 / 0x0D102，U8 枚举按文字显示）  -->
                     <Border
                         DockPanel.Dock="Top"
                         Margin="0,0,0,6"
@@ -397,8 +397,14 @@
                         BorderThickness="1"
                         CornerRadius="6">
                         <Grid>
-                            <TextBlock FontSize="14" FontWeight="Bold" Foreground="#1B2533" Text="电机状态" />
-                            <TextBlock HorizontalAlignment="Right" FontSize="16" FontWeight="Bold" Text="{Binding Monitor.MotorStateText}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" FontSize="14" FontWeight="Bold" Foreground="#1B2533" Text="电机状态" />
+                            <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontSize="16" FontWeight="Bold" Text="{Binding Monitor.MotorStateText}">
                                 <TextBlock.Style>
                                     <Style TargetType="TextBlock">
                                         <Setter Property="Foreground" Value="#7A8797" />
@@ -408,6 +414,19 @@
                                             </DataTrigger>
                                             <DataTrigger Binding="{Binding Monitor.MotorStateIsFault}" Value="True">
                                                 <Setter Property="Foreground" Value="#e53935" />
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                            <TextBlock Grid.Column="2" Margin="16,0,6,0" FontSize="14" FontWeight="Bold" Foreground="#1B2533" Text="档位" />
+                            <TextBlock Grid.Column="3" FontSize="16" FontWeight="Bold" Text="{Binding Monitor.GearText}">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Setter Property="Foreground" Value="#7A8797" />
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding Monitor.GearValid}" Value="True">
+                                                <Setter Property="Foreground" Value="#1B2533" />
                                             </DataTrigger>
                                         </Style.Triggers>
                                     </Style>
